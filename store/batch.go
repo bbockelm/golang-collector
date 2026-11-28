@@ -11,6 +11,9 @@ import (
 
 	"github.com/PelicanPlatform/classad/classad"
 	"github.com/PelicanPlatform/classad/collections"
+	"go.opentelemetry.io/otel/trace"
+
+	"github.com/bbockelm/golang-collector/tracing"
 )
 
 // BatchWriter is an optional Backend capability: apply many ad upserts in one
@@ -427,9 +430,19 @@ func (b *BufferedBackend) tryFlush(ctx context.Context) error {
 }
 
 // flushLocked is the body of a flush; the caller holds flushMu.
-func (b *BufferedBackend) flushLocked(ctx context.Context) error {
+//
+// It is traced as a collector.store.flush span: a child of the query whose read
+// triggered it (tryFlush), or, for the background writer's flushes, a new root sampled
+// at the configured ratio. Its ctx reaches the backend, so a remote database records
+// its commits under it.
+func (b *BufferedBackend) flushLocked(ctx context.Context) (err error) {
 	ctx, cancel := b.flushContext(ctx)
 	defer cancel()
+	ctx, span := tracing.Start(ctx, "collector.store.flush", trace.SpanKindInternal)
+	defer func() {
+		tracing.SetError(span, err)
+		span.End()
+	}()
 
 	start := time.Now()
 	startNano := start.UnixNano()
@@ -455,8 +468,14 @@ func (b *BufferedBackend) flushLocked(ctx context.Context) error {
 	b.inval = nil
 	b.observeDepthLocked()
 	b.mu.Unlock()
+	if span.IsRecording() {
+		span.SetAttributes(
+			tracing.AttrFlushAds.Int(len(batch)),
+			tracing.AttrFlushInvalidations.Int(len(pend)),
+		)
+	}
 
-	err := b.applyBatch(ctx, batch, keys)
+	err = b.applyBatch(ctx, batch, keys)
 	if ierr := b.applyInvalidations(ctx, pend); ierr != nil && err == nil {
 		err = ierr
 	}

@@ -15,8 +15,10 @@ import (
 	"github.com/htcondor/cedar/security"
 	cedarserver "github.com/htcondor/cedar/server"
 	"github.com/htcondor/cedar/watch"
+	"go.opentelemetry.io/otel/trace"
 
 	"github.com/bbockelm/golang-collector/store"
+	"github.com/bbockelm/golang-collector/tracing"
 )
 
 // New builds a cedar command-dispatch server that serves the collector protocol
@@ -54,13 +56,13 @@ func Register(cs *cedarserver.Server, st store.Backend, fwd *Forwarder) {
 	// that the ad was stored.
 	cs.Handle(commands.UPDATE_STARTD_AD_WITH_ACK, ackUpdateHandler(st, store.StartdAd, fwd), CommandPerm(commands.UPDATE_STARTD_AD_WITH_ACK))
 	for cmd, t := range queryCommands {
-		cs.Handle(cmd, queryHandler(st, t), CommandPerm(cmd))
+		cs.Handle(cmd, queryHandler(st, t, cmd), CommandPerm(cmd))
 	}
 	// QUERY_MULTIPLE_ADS / QUERY_MULTIPLE_PVT_ADS: one query ad names several
 	// target types (TargetType is a list) with optional per-type constraints; the
 	// negotiator uses these every cycle to fetch Submitter + Machine ads at once.
-	cs.Handle(commands.QUERY_MULTIPLE_ADS, multiQueryHandler(st), CommandPerm(commands.QUERY_MULTIPLE_ADS))
-	cs.Handle(commands.QUERY_MULTIPLE_PVT_ADS, multiQueryHandler(st), CommandPerm(commands.QUERY_MULTIPLE_PVT_ADS))
+	cs.Handle(commands.QUERY_MULTIPLE_ADS, multiQueryHandler(st, commands.QUERY_MULTIPLE_ADS), CommandPerm(commands.QUERY_MULTIPLE_ADS))
+	cs.Handle(commands.QUERY_MULTIPLE_PVT_ADS, multiQueryHandler(st, commands.QUERY_MULTIPLE_PVT_ADS), CommandPerm(commands.QUERY_MULTIPLE_PVT_ADS))
 	for cmd, t := range invalidateCommands {
 		cs.Handle(cmd, invalidateHandler(st, t, cmd, fwd), CommandPerm(cmd))
 	}
@@ -212,7 +214,10 @@ func ackUpdateHandler(st store.Backend, t store.AdType, fwd *Forwarder) cedarser
 // queryHandler reads a query ad, evaluates its constraint against table t, and
 // streams matching ads back as PutInt32(1)+PutClassAd per ad, terminated by
 // PutInt32(0) -- the framing the collector query protocol expects.
-func queryHandler(st store.Backend, t store.AdType) cedarserver.HandlerFunc {
+//
+// The query is traced as one collector.query span (see tracedRelay), started once
+// the query ad is read so the span covers the read of the table and the reply.
+func queryHandler(st store.Backend, t store.AdType, cmd int) cedarserver.HandlerFunc {
 	return func(ctx context.Context, c *cedarserver.Conn) error {
 		req := message.NewMessageFromStream(c.Stream)
 		queryAd, err := req.GetClassAd(ctx)
@@ -227,8 +232,11 @@ func queryHandler(st store.Backend, t store.AdType) cedarserver.HandlerFunc {
 		// through unredacted -- serving them is the whole point of that table.
 		redact := t != store.StartdPvtAd
 
+		ctx, span := startQuerySpan(ctx, cmd, queryAttrs(t, constraint, projection, limit, redact)...)
+		defer span.End()
+
 		resp := message.NewMessageForStream(c.Stream)
-		if err := relayMatches(ctx, resp, st, t, constraint, projection, limit, redact); err != nil {
+		if err := tracedRelay(ctx, span, resp, st, t, constraint, projection, limit, redact); err != nil {
 			return err
 		}
 		if err := resp.PutInt32(ctx, 0); err != nil {
@@ -247,16 +255,23 @@ func queryHandler(st store.Backend, t store.AdType) cedarserver.HandlerFunc {
 // The private-attr variant is served identically: the negotiator obtains startd
 // claim capabilities through the dedicated QUERY_STARTD_PVT_ADS command, so the
 // multi-query only needs the public ads of each target table.
-func multiQueryHandler(st store.Backend) cedarserver.HandlerFunc {
+//
+// The query is traced as a collector.query span with one collector.query.table
+// child per target type read.
+func multiQueryHandler(st store.Backend, cmd int) cedarserver.HandlerFunc {
 	return func(ctx context.Context, c *cedarserver.Conn) error {
 		queryAd, err := message.NewMessageFromStream(c.Stream).GetClassAd(ctx)
 		if err != nil {
 			return err
 		}
 		targets, _ := queryAd.EvaluateAttrString(attrTargetType)
+		targetList := splitAttrs(targets)
+
+		ctx, span := startQuerySpan(ctx, cmd, trace.WithAttributes(tracing.AttrTargets.Int(len(targetList))))
+		defer span.End()
 
 		resp := message.NewMessageForStream(c.Stream)
-		for _, target := range splitAttrs(targets) {
+		for _, target := range targetList {
 			adType, ok := store.AdTypeForTarget(target)
 			if !ok {
 				continue // unknown target type: skip it, like the C++ collector
@@ -266,7 +281,11 @@ func multiQueryHandler(st store.Backend) cedarserver.HandlerFunc {
 			// claim caps through the dedicated QUERY_STARTD_PVT_ADS command), so every
 			// response here is redacted.
 			redact := adType != store.StartdPvtAd
-			if err := relayMatches(ctx, resp, st, adType, constraint, projection, limit, redact); err != nil {
+			tctx, tspan := tracing.Start(ctx, spanQueryTable, trace.SpanKindInternal, queryAttrs(adType, constraint, projection, limit, redact)...)
+			err := tracedRelay(tctx, tspan, resp, st, adType, constraint, projection, limit, redact)
+			tspan.End()
+			if err != nil {
+				tracing.SetError(span, err)
 				return err
 			}
 		}
@@ -290,7 +309,20 @@ func multiQueryHandler(st store.Backend) cedarserver.HandlerFunc {
 // multi-type (negotiator) query handlers so both get the same fast paths and the same
 // wire encoding.
 func relayMatches(ctx context.Context, resp *message.Message, st store.Backend, t store.AdType, constraint string, projection []string, limit int, redact bool) error {
+	return relay(ctx, resp, st, t, constraint, projection, limit, redact, nil)
+}
+
+// relay is relayMatches, also measuring into rs when rs is non-nil: the read path that
+// served the query, the ads and bytes sent, and the time spent writing them (see
+// tracedRelay). A nil rs measures nothing, so an untraced query pays nothing per ad.
+func relay(ctx context.Context, resp *message.Message, st store.Backend, t store.AdType, constraint string, projection []string, limit int, redact bool, rs *relayStats) error {
 	n := 0
+	// setPath records which read path served the query.
+	setPath := func(p string) {
+		if rs != nil {
+			rs.path = p
+		}
+	}
 	var sendErr error
 	// srcRedacted: the backend guaranteed no private attribute reaches sendOne (it
 	// stripped them at the source via its intern table's per-id private flags), so
@@ -314,6 +346,10 @@ func relayMatches(ctx context.Context, resp *message.Message, st store.Backend, 
 		// without re-adding them as attributes the C++ negotiator sees typeless ads in a
 		// multi-query and buckets "0 submitter, 0 startd", matching nothing.
 		exprs = typeAttrs.with(exprs, ra.MyType, ra.TargetType)
+		var begin time.Time
+		if rs != nil {
+			begin = time.Now()
+		}
 		if err := resp.PutInt32(ctx, 1); err != nil {
 			sendErr = err
 			return false
@@ -321,6 +357,9 @@ func relayMatches(ctx context.Context, resp *message.Message, st store.Backend, 
 		if err := resp.PutClassAdRawBytes(ctx, exprs, "", ""); err != nil {
 			sendErr = err
 			return false
+		}
+		if rs != nil {
+			rs.wrote(begin, exprBytes(exprs))
 		}
 		n++
 		return true
@@ -342,6 +381,7 @@ func relayMatches(ctx context.Context, resp *message.Message, st store.Backend, 
 	// without the capability) falls through to the text paths below; a mid-stream
 	// failure cannot (rows already went out) and fails the query.
 	if wrs, ok := st.(store.WireRowStreamer); ok {
+		setPath(pathWireRows)
 		var rbuf []byte
 		var roffs []int
 		var rexprs [][]byte
@@ -361,6 +401,10 @@ func relayMatches(ctx context.Context, resp *message.Message, st store.Backend, 
 				rexprs = append(rexprs, rbuf[roffs[i]:roffs[i+1]])
 			}
 			out := typeAttrs.with(rexprs, mt, tt)
+			var begin time.Time
+			if rs != nil {
+				begin = time.Now()
+			}
 			if err := resp.PutInt32(ctx, 1); err != nil {
 				sendErr = err
 				return false
@@ -368,6 +412,9 @@ func relayMatches(ctx context.Context, resp *message.Message, st store.Backend, 
 			if err := resp.PutClassAdRawBytes(ctx, out, "", ""); err != nil {
 				sendErr = err
 				return false
+			}
+			if rs != nil {
+				rs.wrote(begin, exprBytes(out))
 			}
 			relayed = true
 			n++
@@ -394,6 +441,7 @@ func relayMatches(ctx context.Context, resp *message.Message, st store.Backend, 
 			if rrq, ok := st.(store.RedactedRawQueryer); ok {
 				raw, err := rrq.QueryRawRedacted(ctx, t, constraint, limit)
 				if err == nil {
+					setPath(pathRawRedacted)
 					srcRedacted = true
 					return sendRaw(raw)
 				}
@@ -402,13 +450,15 @@ func relayMatches(ctx context.Context, resp *message.Message, st store.Backend, 
 				}
 			}
 		}
-		if rs, ok := st.(store.RawStreamer); ok {
-			if err := rs.QueryRawStream(ctx, t, constraint, limit, sendOne); err != nil {
+		if rst, ok := st.(store.RawStreamer); ok {
+			setPath(pathRawStream)
+			if err := rst.QueryRawStream(ctx, t, constraint, limit, sendOne); err != nil {
 				return err
 			}
 			return sendErr
 		}
 		if rq, ok := st.(store.RawQueryer); ok {
+			setPath(pathRaw)
 			raw, err := rq.QueryRaw(ctx, t, constraint, limit)
 			if err != nil {
 				return err
@@ -420,6 +470,7 @@ func relayMatches(ctx context.Context, resp *message.Message, st store.Backend, 
 			if prq, ok := st.(store.RedactedProjectedRawQueryer); ok {
 				raw, err := prq.QueryRawProjectRedacted(ctx, t, constraint, projection, limit)
 				if err == nil {
+					setPath(pathProjectedRawRedacted)
 					srcRedacted = true
 					return sendRaw(raw)
 				}
@@ -429,12 +480,14 @@ func relayMatches(ctx context.Context, resp *message.Message, st store.Backend, 
 			}
 		}
 		if prs, ok := st.(store.ProjectedRawStreamer); ok {
+			setPath(pathProjectedRawStream)
 			if err := prs.QueryRawProjectStream(ctx, t, constraint, projection, limit, sendOne); err != nil {
 				return err
 			}
 			return sendErr
 		}
 		if prq, ok := st.(store.ProjectedRawQueryer); ok {
+			setPath(pathProjectedRaw)
 			raw, err := prq.QueryRawProject(ctx, t, constraint, projection, limit)
 			if err != nil {
 				return err
@@ -445,6 +498,7 @@ func relayMatches(ctx context.Context, resp *message.Message, st store.Backend, 
 
 	// Materialized fallback: decode each ad, project locally, re-encode via putAd (which
 	// writes MyType/TargetType as attributes itself).
+	setPath(pathMaterialized)
 	ads, err := st.Query(ctx, t, constraint, limit)
 	if err != nil {
 		return err
@@ -453,11 +507,20 @@ func relayMatches(ctx context.Context, resp *message.Message, st store.Backend, 
 		if limit > 0 && n >= limit {
 			break
 		}
+		var begin time.Time
+		if rs != nil {
+			begin = time.Now()
+		}
 		if err := resp.PutInt32(ctx, 1); err != nil {
 			return err
 		}
 		if err := putAd(ctx, resp, project(ad, projection), redact); err != nil {
 			return err
+		}
+		if rs != nil {
+			// The materialized path re-encodes inside putAd; its size is not known
+			// here without rendering the ad a second time, so only the ad is counted.
+			rs.wrote(begin, 0)
 		}
 		n++
 	}

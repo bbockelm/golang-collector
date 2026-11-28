@@ -15,6 +15,8 @@ import (
 	"github.com/PelicanPlatform/classad/collections"
 	"github.com/PelicanPlatform/classad/db"
 	"github.com/PelicanPlatform/classad/dbrpc"
+
+	"github.com/bbockelm/golang-collector/tracing"
 )
 
 // RetryPolicy governs how RPCBackend rides out a transient database outage: how it
@@ -262,7 +264,11 @@ func (lane *connLane) dialShared() {
 	mc, err := lane.dial(lane.ctx)
 	var cl *dbrpc.Client
 	if err == nil {
-		cl = dbrpc.NewClient(mc)
+		// Attach the caller's span to each request, so a traced query or flush is
+		// recorded by the database as its child. dbrpc sends only a sampled context, to a
+		// server that advertises support, and DBRPCTraceContext reports nothing while
+		// tracing is off: an untraced request is sent exactly as before.
+		cl = dbrpc.NewClient(mc, dbrpc.WithTraceContext(tracing.DBRPCTraceContext))
 		// Localize where each write-path round-trip spends its time (client write-lock /
 		// socket send / server wait) so a flush stall can be attributed without a server
 		// profile. Cheap: three Observe calls per unary RPC.
