@@ -106,7 +106,8 @@ func run() error {
 	// after the privilege drop: its token file is read as root by re-raising, never as
 	// the condor account. Deferred before the collector's Close, so it exports the spans of
 	// the store's final flush.
-	defer startTracing(cfg, log)()
+	stopTracing, traceHook := startTracing(cfg, log)
+	defer stopTracing()
 
 	// The collector core -- store, protocol handlers, CONDOR_VIEW_HOST forwarding,
 	// and background dictionary retraining + ad expiry -- exactly as the embeddable
@@ -154,6 +155,8 @@ func run() error {
 	// background loops stop, since it is deferred first).
 	defer func() { _ = c.Close() }()
 	st, srv := c.Store(), c.Server()
+	// Join callers' traces sent over CEDAR (nil, and free, when tracing is off).
+	srv.TraceCommand = traceHook
 	// DC_NOP / DC_CONFIG_VAL / etc. so condor_who, condor_ping and condor_config_val work.
 	d.RegisterDefaultCommands(srv)
 

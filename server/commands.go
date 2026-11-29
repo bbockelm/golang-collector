@@ -3,7 +3,10 @@
 package server
 
 import (
+	"strings"
+
 	"github.com/htcondor/cedar/commands"
+	"github.com/htcondor/cedar/watch"
 	"github.com/htcondor/golang-htcondor/authz"
 
 	"github.com/bbockelm/golang-collector/store"
@@ -31,6 +34,50 @@ func CommandNames() map[int]string {
 	}
 	return names
 }
+
+// CommandName returns a collector command's name (QUERY_STARTD_ADS, WatchAds, ...),
+// or "UNKNOWN" for a command the collector does not serve. It is the condor.command
+// attribute of the collector's spans.
+func CommandName(cmd int) string { return commandName(cmd) }
+
+// CommandByName returns the collector command called name, compared
+// case-insensitively, as COLLECTOR_OTEL_UNTRACED_COMMANDS names them.
+func CommandByName(name string) (int, bool) {
+	for cmd, c := range collectorCommands {
+		if strings.EqualFold(c.name, name) {
+			return cmd, true
+		}
+	}
+	if strings.EqualFold(name, watchAdsName) {
+		return watch.WatchAds, true
+	}
+	return 0, false
+}
+
+// IsCollectorCommand reports whether cmd is part of the collector protocol, as
+// opposed to a DC_* default, CCB or embedded-negotiator command sharing the command
+// socket. Only these are traced by tracing/cedarhook.
+func IsCollectorCommand(cmd int) bool {
+	_, ok := collectorCommands[cmd]
+	return ok || cmd == watch.WatchAds
+}
+
+// IsUpdateCommand reports whether cmd stores or removes ads: an UPDATE_* or
+// INVALIDATE_* command. These arrive by the thousand per second, so traced ones
+// count against COLLECTOR_OTEL_MAX_UPDATE_SPANS.
+func IsUpdateCommand(cmd int) bool {
+	if _, ok := updateCommands[cmd]; ok {
+		return true
+	}
+	if _, ok := invalidateCommands[cmd]; ok {
+		return true
+	}
+	return cmd == commands.UPDATE_STARTD_AD_WITH_ACK
+}
+
+// watchAdsName is the WatchAds command's name; it is Go-only, so it is not in the
+// C++ collector's table.
+const watchAdsName = "WatchAds"
 
 // commandInfo is a collector command's name and authorization level.
 type commandInfo struct {
