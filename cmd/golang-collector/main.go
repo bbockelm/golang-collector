@@ -102,6 +102,12 @@ func run() error {
 	// Route cedar's security/server slog output into CollectorLog.
 	slog.SetDefault(d.Slog())
 
+	// Optional OpenTelemetry tracing (COLLECTOR_OTEL_ENDPOINT; off by default). Started
+	// after the privilege drop: its token file is read as root by re-raising, never as
+	// the condor account. Deferred before the collector's Close, so it exports the spans of
+	// the store's final flush.
+	defer startTracing(cfg, log)()
+
 	// The collector core -- store, protocol handlers, CONDOR_VIEW_HOST forwarding,
 	// and background dictionary retraining + ad expiry -- exactly as the embeddable
 	// collector library provides it. This daemon wraps it with the condor_master
