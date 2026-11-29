@@ -11,6 +11,7 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
+	"go.opentelemetry.io/otel/trace"
 
 	"github.com/bbockelm/golang-collector/tracing"
 )
@@ -58,19 +59,24 @@ func Attr(span sdktrace.ReadOnlySpan, key attribute.Key) (attribute.Value, bool)
 	return attribute.Value{}, false
 }
 
-// AssertNoValueContains fails the test if any attribute of any ended span, or any
-// span's status description, contains one of secrets.
+// AssertNoValueContains fails the test if any ended span's name, attribute (key or
+// value), event, link attribute or status description contains one of secrets.
 func AssertNoValueContains(t testing.TB, rec *tracetest.SpanRecorder, secrets ...string) {
 	t.Helper()
 	for _, s := range rec.Ended() {
-		texts := []string{s.Status().Description}
+		texts := []string{s.Name(), s.Status().Description}
 		for _, kv := range s.Attributes() {
-			texts = append(texts, kv.Value.String())
+			texts = append(texts, string(kv.Key), kv.Value.String())
 		}
 		for _, ev := range s.Events() {
 			texts = append(texts, ev.Name)
 			for _, kv := range ev.Attributes {
-				texts = append(texts, kv.Value.String())
+				texts = append(texts, string(kv.Key), kv.Value.String())
+			}
+		}
+		for _, l := range s.Links() {
+			for _, kv := range l.Attributes {
+				texts = append(texts, string(kv.Key), kv.Value.String())
 			}
 		}
 		for _, text := range texts {
@@ -81,4 +87,30 @@ func AssertNoValueContains(t testing.TB, rec *tracetest.SpanRecorder, secrets ..
 			}
 		}
 	}
+}
+
+// AssertAttrs fails the test unless span has each attribute in want with that value
+// (an int64, float64, bool or string).
+func AssertAttrs(t testing.TB, span sdktrace.ReadOnlySpan, want map[string]any) {
+	t.Helper()
+	for k, v := range want {
+		got, ok := Attr(span, attribute.Key(k))
+		if !ok {
+			t.Errorf("span %s: attribute %s missing", span.Name(), k)
+			continue
+		}
+		if got.AsInterface() != v {
+			t.Errorf("span %s: attribute %s = %v (%T), want %v (%T)", span.Name(), k, got.AsInterface(), got.AsInterface(), v, v)
+		}
+	}
+}
+
+// Linked reports whether span has a link to the span sc names.
+func Linked(span sdktrace.ReadOnlySpan, sc trace.SpanContext) bool {
+	for _, l := range span.Links() {
+		if l.SpanContext.TraceID() == sc.TraceID() && l.SpanContext.SpanID() == sc.SpanID() {
+			return true
+		}
+	}
+	return false
 }

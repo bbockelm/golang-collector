@@ -9,8 +9,10 @@ import (
 	"github.com/htcondor/cedar/message"
 	cedarserver "github.com/htcondor/cedar/server"
 	"github.com/htcondor/cedar/watch"
+	"go.opentelemetry.io/otel/trace"
 
 	"github.com/bbockelm/golang-collector/store"
+	"github.com/bbockelm/golang-collector/tracing"
 )
 
 // watchHandler serves the WatchAds command: it reads a subscribe request, then
@@ -50,7 +52,19 @@ func watchHandler(st store.Backend) cedarserver.HandlerFunc {
 			}
 		}()
 
-		seq, err := st.Watch(watchCtx, adType, cursor, constraint)
+		// A short collector.watch.subscribe span over the subscribe call only: the
+		// subscription lasts as long as the client, so nothing per event is spanned.
+		// Then end the command's CEDAR server span (if the hook started one) now,
+		// rather than when the subscription ends hours later.
+		sctx, span := tracing.Start(ctx, spanWatchSubscribe, tracing.ServerKind(ctx), trace.WithAttributes(
+			tracing.AttrCommand.String(watchAdsName),
+			tracing.AttrAdType.String(adType.String()),
+			tracing.AttrConstraintPresent.Bool(constraint != ""),
+		))
+		seq, err := st.Watch(trace.ContextWithSpan(watchCtx, trace.SpanFromContext(sctx)), adType, cursor, constraint)
+		tracing.SetError(span, err)
+		span.End()
+		c.FinishTrace()
 		if err != nil {
 			return err
 		}

@@ -21,6 +21,7 @@ import (
 	"go.opentelemetry.io/otel/propagation"
 	"go.opentelemetry.io/otel/sdk/resource"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/trace"
 
 	"github.com/bbockelm/golang-collector/tracing"
 )
@@ -80,13 +81,43 @@ func ResolveEndpoint(endpoint string) (string, error) {
 
 // Sampler is the collector's sampler: a span whose parent was sampled is recorded and
 // one whose parent was not is dropped, whether the parent is remote or local; a new
-// root is recorded with probability ratio. With ratio 0 it is ParentBased(NeverSample),
-// htcondordb's sampler: the collector records only what a caller chose to trace.
+// root that links to a sampled span is recorded; any other new root is recorded with
+// probability ratio. With ratio 0 it is ParentBased(NeverSample), htcondordb's
+// sampler, plus the link rule: the collector records only what a caller chose to
+// trace.
+//
+// The link rule is for collector.store.flush. A background flush is a root, and it
+// links to the traced updates whose ads it carries. Without the rule a flush carrying
+// a traced update would be dropped at ratio 0, and the update's storage write would be
+// missing from every trace. Only the collector's own spans carry links, and only to
+// spans it recorded under a trusted caller's trace, so the rule cannot be driven from
+// outside; a flush runs at most once per COLLECTOR_BATCH_WINDOW_MS, which bounds what
+// it adds.
 func Sampler(ratio float64) sdktrace.Sampler {
 	if ratio <= 0 {
-		return sdktrace.ParentBased(sdktrace.NeverSample())
+		return sdktrace.ParentBased(linkedRoot{sdktrace.NeverSample()})
 	}
-	return sdktrace.ParentBased(sdktrace.TraceIDRatioBased(ratio))
+	return sdktrace.ParentBased(linkedRoot{sdktrace.TraceIDRatioBased(ratio)})
+}
+
+// linkedRoot is the root sampler under ParentBased: it records a root that links to a
+// sampled span, and leaves every other root to base.
+type linkedRoot struct{ base sdktrace.Sampler }
+
+func (s linkedRoot) ShouldSample(p sdktrace.SamplingParameters) sdktrace.SamplingResult {
+	for _, l := range p.Links {
+		if l.SpanContext.IsSampled() {
+			return sdktrace.SamplingResult{
+				Decision:   sdktrace.RecordAndSample,
+				Tracestate: trace.SpanContextFromContext(p.ParentContext).TraceState(),
+			}
+		}
+	}
+	return s.base.ShouldSample(p)
+}
+
+func (s linkedRoot) Description() string {
+	return "LinkedRoot{" + s.base.Description() + "}"
 }
 
 // Start builds a TracerProvider that batches spans to cfg.Endpoint, installs it as the

@@ -54,11 +54,13 @@ func advertisePubPvtAndCheck(t *testing.T, addr string) {
 		t.Fatalf("advertise pub+pvt: %v", err)
 	}
 
+	// Not acked: the ads appear once the server has processed the update, so
+	// poll rather than race the store (as advertisePvtWithClaimIDAndCheck does).
 	q := mustAd(t, `[MyType="Query"; TargetType="Machine"; Requirements=true]`)
-	if got := runQuery(t, addr, commands.QUERY_STARTD_ADS, q); len(got) != 1 {
+	if got := pollQuery(t, addr, commands.QUERY_STARTD_ADS, q, 1); len(got) != 1 {
 		t.Fatalf("public query: got %d ads, want 1", len(got))
 	}
-	pvtAds := runQuery(t, addr, commands.QUERY_STARTD_PVT_ADS, q)
+	pvtAds := pollQuery(t, addr, commands.QUERY_STARTD_PVT_ADS, q, 1)
 	if len(pvtAds) != 1 {
 		t.Fatalf("private query: got %d ads, want 1 (the private ad was not stored on ingest)", len(pvtAds))
 	}
@@ -99,15 +101,7 @@ func advertisePvtWithClaimIDAndCheck(t *testing.T, addr string) {
 	// A collector advertise is not acked, so the private ad appears after the
 	// server processes the update -- poll rather than race the store.
 	q := mustAd(t, `[MyType="Query"; TargetType="Machine"; Requirements=true]`)
-	var pvtAds []*classad.ClassAd
-	deadline := time.Now().Add(3 * time.Second)
-	for {
-		pvtAds = runQuery(t, addr, commands.QUERY_STARTD_PVT_ADS, q)
-		if len(pvtAds) == 1 || time.Now().After(deadline) {
-			break
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
+	pvtAds := pollQuery(t, addr, commands.QUERY_STARTD_PVT_ADS, q, 1)
 	if len(pvtAds) != 1 {
 		t.Fatalf("private query: got %d ads, want 1", len(pvtAds))
 	}
@@ -166,4 +160,19 @@ func TestAdvertiseStartdStoresPublicAndPrivateDB(t *testing.T) {
 	addr, stop := serveCollector(t, buf)
 	defer stop()
 	advertisePubPvtAndCheck(t, addr)
+}
+
+// pollQuery runs q until it returns want ads or 3 s pass, and returns the last
+// answer. A collector advertise is not acked, so an ad appears only once the
+// server has processed the update; querying once races the store.
+func pollQuery(t *testing.T, addr string, cmd int, q *classad.ClassAd, want int) []*classad.ClassAd {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		got := runQuery(t, addr, cmd, q)
+		if len(got) == want || time.Now().After(deadline) {
+			return got
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
 }

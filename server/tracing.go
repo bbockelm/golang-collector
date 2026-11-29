@@ -5,6 +5,8 @@ import (
 	"time"
 
 	"github.com/htcondor/cedar/message"
+	"github.com/htcondor/cedar/watch"
+	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/trace"
 
 	"github.com/bbockelm/golang-collector/store"
@@ -13,9 +15,18 @@ import (
 
 // Span names. A query handler's span is collector.query; a QUERY_MULTIPLE_ADS
 // handler's span has one collector.query.table child per target type it read.
+// Updates and invalidations are spanned only inside a trace a trusted sender sampled
+// (tracing.StartChild); their forwards to view hosts are collector.forward children.
 const (
-	spanQuery      = "collector.query"
-	spanQueryTable = "collector.query.table"
+	spanQuery          = "collector.query"
+	spanQueryTable     = "collector.query.table"
+	spanUpdate         = "collector.update"
+	spanInvalidate     = "collector.invalidate"
+	spanForward        = "collector.forward"
+	spanWatchSubscribe = "collector.watch.subscribe"
+	// eventForwardDropped is the update or invalidate span's event for an ad a full
+	// view-host queue dropped.
+	eventForwardDropped = "collector.forward.dropped"
 )
 
 // Store read paths, as the condor.query.path attribute names them (see relay).
@@ -102,6 +113,9 @@ func commandName(cmd int) string {
 	if c, ok := collectorCommands[cmd]; ok {
 		return c.name
 	}
+	if cmd == watch.WatchAds {
+		return watchAdsName
+	}
 	return "UNKNOWN"
 }
 
@@ -124,4 +138,59 @@ func tracedRelay(ctx context.Context, span trace.Span, resp *message.Message, st
 	finishRelay(span, rs)
 	tracing.SetError(span, err)
 	return err
+}
+
+// startUpdateSpan starts an update handler's collector.update span, which exists only
+// under a sampled span (the CEDAR hook's server span for a traced sender): updates
+// are never locally rooted. Untraced, it returns ctx and a non-recording span without
+// allocating.
+func startUpdateSpan(ctx context.Context, cmd int, t store.AdType) (context.Context, trace.Span) {
+	if !tracing.InSampledTrace(ctx) {
+		return ctx, tracing.NoSpan()
+	}
+	return tracing.StartChild(ctx, spanUpdate, trace.SpanKindInternal, trace.WithAttributes(
+		tracing.AttrCommand.String(commandName(cmd)),
+		tracing.AttrAdType.String(t.String()),
+	))
+}
+
+// finishUpdate records an update's sizes and its store call on span, if it is
+// recording. rejected is a store refusal of the ad, which the handler skips without
+// failing the connection; it is recorded as error.type "rejected", never with the
+// error's text, which can quote the ad.
+func finishUpdate(span trace.Span, text string, pvtBytes int, storeTime time.Duration, err error) {
+	if !span.IsRecording() {
+		return
+	}
+	span.SetAttributes(
+		tracing.AttrUpdateBytes.Int(len(text)),
+		tracing.AttrUpdatePvtBytes.Int(pvtBytes),
+		tracing.AttrUpdateStoreMS.Float64(ms(storeTime)),
+	)
+	switch {
+	case err == nil:
+	case isCanceled(err):
+		tracing.SetError(span, err)
+	default:
+		span.SetAttributes(tracing.AttrErrorType.String("rejected"))
+		span.SetStatus(codes.Error, "")
+	}
+}
+
+// startInvalidateSpan starts an invalidate handler's collector.invalidate span, under
+// the same rule as startUpdateSpan. byConstraint says how the invalidation named its
+// ads; the constraint itself is never recorded.
+func startInvalidateSpan(ctx context.Context, cmd int, t store.AdType, byConstraint bool) (context.Context, trace.Span) {
+	if !tracing.InSampledTrace(ctx) {
+		return ctx, tracing.NoSpan()
+	}
+	by := "key"
+	if byConstraint {
+		by = "constraint"
+	}
+	return tracing.StartChild(ctx, spanInvalidate, trace.SpanKindInternal, trace.WithAttributes(
+		tracing.AttrCommand.String(commandName(cmd)),
+		tracing.AttrAdType.String(t.String()),
+		tracing.AttrInvalidateBy.String(by),
+	))
 }

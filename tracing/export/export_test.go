@@ -72,6 +72,39 @@ func TestSampler(t *testing.T) {
 	}
 }
 
+// TestSamplerLinkedRoot checks the link rule: a new root that links to a sampled span
+// (a store flush carrying a traced update) is recorded at any ratio; one whose links are
+// unsampled is left to the ratio; and a link never overrides an unsampled parent.
+func TestSamplerLinkedRoot(t *testing.T) {
+	link := func(flags trace.TraceFlags) trace.Link {
+		return trace.Link{SpanContext: trace.NewSpanContext(trace.SpanContextConfig{
+			TraceID: trace.TraceID{0xcc, 1}, SpanID: trace.SpanID{0xdd, 1}, TraceFlags: flags,
+		})}
+	}
+	decide := func(s sdktrace.Sampler, parent context.Context, links ...trace.Link) bool {
+		res := s.ShouldSample(sdktrace.SamplingParameters{
+			ParentContext: parent, TraceID: trace.TraceID{1, 2, 3}, Name: "collector.store.flush", Links: links,
+		})
+		return res.Decision == sdktrace.RecordAndSample
+	}
+	root := context.Background()
+	if !decide(Sampler(0), root, link(0), link(trace.FlagsSampled)) {
+		t.Error("ratio 0: a root linking to a sampled span was not recorded")
+	}
+	if decide(Sampler(0), root, link(0)) {
+		t.Error("ratio 0: a root linking only to unsampled spans was recorded")
+	}
+	unsampledParent := trace.ContextWithSpanContext(root, trace.NewSpanContext(trace.SpanContextConfig{
+		TraceID: trace.TraceID{0xee, 1}, SpanID: trace.SpanID{0xff, 1},
+	}))
+	if decide(Sampler(1), unsampledParent, link(trace.FlagsSampled)) {
+		t.Error("a link overrode an unsampled parent")
+	}
+	if d := Sampler(0).Description(); !strings.Contains(d, "LinkedRoot") {
+		t.Errorf("Description() = %q, want it to name the link rule", d)
+	}
+}
+
 func TestStartRejectsBadConfig(t *testing.T) {
 	for _, cfg := range []Config{
 		{},

@@ -8,7 +8,7 @@ require (
 	github.com/PelicanPlatform/classad/db v0.45.0
 	github.com/PelicanPlatform/classad/dbrpc v0.45.0
 	github.com/bbockelm/golang-ccb v0.6.1
-	github.com/htcondor/cedar v0.7.17
+	github.com/htcondor/cedar v0.7.19
 	github.com/htcondor/golang-htcondor v0.26.1
 	github.com/prometheus/client_golang v1.25.0
 	go.opentelemetry.io/otel v1.47.0

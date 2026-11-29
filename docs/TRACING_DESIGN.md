@@ -1,8 +1,12 @@
 # OpenTelemetry tracing for htc-collector
 
-Status: design, plus the first part of the work, which needs nothing from cedar
-(see [What lands now](#what-lands-now)). Line numbers are at the head of the PR that
-adds this document.
+Status: implemented. The first part (queries, store flushes, dbrpc propagation)
+needed nothing from cedar and landed with this document. The rest (updates,
+invalidations, forwards, the CEDAR server span, watch) waited for cedar's trace
+hooks and landed with cedar v0.7.19. See [What landed](#what-landed), and
+[What cedar provides](#what-cedar-provides-v0719) for where cedar's API turned out
+different from what this document first asked for. Collector line numbers are at the
+head of the PR that implemented the cedar phase; cedar line numbers are at v0.7.19.
 
 ## Goals and non-goals
 
@@ -29,26 +33,26 @@ Non-goals:
 | HTTP API server | golang-htcondor `webapi/tracing`, `webapi/httpserver/spans.go` | `otelhttp` server spans, child spans per operation, `ParentBased(TraceIDRatioBased(HTTP_API_OTEL_SAMPLE_RATIO))`, propagates to dbrpc with `dbrpc.WithTraceContext` |
 | htcondordb | htcondordb `tracing/`, `server/server.go` | `dbrpc.ServeOptions.TraceRequest` hook builds a server span per traced dbrpc request; `ParentBased(NeverSample)`; honours only `HTCONDORDB_OTEL_TRUSTED_PEERS`; bearer token from `HTCONDORDB_OTEL_TOKEN_FILE` read with `droppriv.OpenAsRoot` |
 | dbrpc (classad v0.45.0) | `dbrpc/frameext.go` | binary W3C trace context in a request-frame extension; client sends it only when sampled and the server advertises the feature |
-| cedar | in progress | trace context in the security-negotiation ClassAd plus a server hook (see [What the collector needs from cedar](#what-the-collector-needs-from-cedar)) |
+| cedar (v0.7.19) | `rpctrace/`, `server/trace.go`, `security/auth.go` | W3C trace context as the `TraceParent` attribute of the client's security ad, a `Server.TraceCommand` hook called for every command, `SecurityConfig.TraceContext` on the client (see [What cedar provides](#what-cedar-provides-v0719)) |
 
 ## How the collector receives requests
 
 Two facts about cedar dispatch shape the whole design:
 
-1. **Trace context can only arrive with a handshake.** cedar's `ServeConn` runs the
-   security handshake (`cedar@v0.7.17/server/server.go:668`), builds a `Conn`
-   (`:715`) and calls the handler (`:722`). The collector's update and invalidate
-   handlers call `c.KeepAlive()` (`server/server.go:88`, `:186`, `:649`), so cedar then
-   reads the *next* command integer on the same session (`server.go:736` in cedar)
-   and dispatches it with **no new handshake**. A daemon streams its schedd ad and
+1. **Trace context can only arrive with a handshake.** cedar's `ServeConn`
+   (`cedar@v0.7.19/server/server.go:704`) runs the security handshake (`:769`),
+   builds a `Conn` (`:827`) and calls the handler (`:835`). The collector's update
+   and invalidate handlers call `c.KeepAlive()` (`server/server.go:88`, `:201`,
+   `:675`), so cedar then reads the *next* command integer on the same session
+   (`:852` in cedar) and dispatches it with **no new handshake**. A daemon streams its schedd ad and
    every submitter ad down one socket this way. A C++ collector forwarding to us as
    a view host streams the whole pool's update feed down one socket. A trace context
    in the security ClassAd therefore belongs to the first command on a connection.
    No later command on that connection carries one of its own.
-2. **Updates are buffered.** With a persistent backend, `updateHandler` calls
-   `st.UpdateOldText` (`server/server.go:107`). For a `BufferedBackend` that is
-   `enqueue` (`store/batch.go:304`), which returns at once. The write to storage
-   happens later in a flush on the background writer (`store/batch.go:272`, `:284`)
+2. **Updates are buffered.** `updateHandler` calls `st.UpdateOldText`
+   (`server/server.go:119`). For a `BufferedBackend` that is `enqueue`
+   (`store/batch.go:310`), which returns at once. The write to storage
+   happens later in a flush on the background writer (`store/batch.go:286`, `:291`)
    that carries up to `COLLECTOR_BATCH_MAX_ADS` ads from many senders. An update's
    storage cost is not on its own call stack.
 
@@ -58,15 +62,15 @@ Two facts about cedar dispatch shape the whole design:
 
 | Span | Kind | Where | Status |
 | --- | --- | --- | --- |
-| `collector.query` | server (internal under a cedar server span) | `queryHandler`, `server/server.go:235` | **lands now** |
-| `collector.query` with `collector.query.table` children | server, internal children | `multiQueryHandler`, `server/server.go:270` and `:284` | **lands now** |
-| `collector.store.flush` (read-triggered) | internal, child of the query | `flushLocked`, `store/batch.go:441` via `tryFlush` (`:418`) | **lands now** |
-| `dbrpc.<Op>` in htcondordb | server, child of the query | dbrpc client option at `store/rpcbackend.go:271` | **lands now** (htcondordb records it) |
+| `collector.query` | server (internal under a cedar server span) | `queryHandler`, `server/server.go:246` | landed |
+| `collector.query` with `collector.query.table` children | server, internal children | `multiQueryHandler`, `server/server.go:287` | landed |
+| `collector.store.flush` (read-triggered) | internal, child of the query | `flushLocked`, `store/batch.go:452` via `tryFlush` | landed |
+| `dbrpc.<Op>` in htcondordb | server, child of the query | dbrpc client option at `store/rpcbackend.go:271` | landed (htcondordb records it) |
 
 The span starts after the query ad is read, so the read of the query ad is not
-part of it, and ends when the handler returns. `relay` (`server/server.go:318`)
+part of it, and ends when the handler returns. `relay` (`server/server.go:344`)
 measures only when the span is recording. It picks up the read path that served the
-query (`condor.query.path`: `wire_rows` at `:389` through `materialized` at `:501`),
+query (`condor.query.path`: `wire_rows` at `:410` through `materialized` at `:527`),
 the ads and rendered bytes sent, and the time spent in client writes. The "matching
 phase" is the rest of the time: `match_ms = duration - write_ms`. That is the time
 spent waiting on the store for the next matching ad. For the remote database it
@@ -92,104 +96,173 @@ run at human or negotiator-cycle rate, so even 1.0 is a modest volume.
 
 | Span | Kind | Where | Status |
 | --- | --- | --- | --- |
-| cedar server span for the traced command | server | cedar hook, installed on the server in `cmd/golang-collector/main.go` | needs cedar |
-| `collector.update` | internal | `updateHandler`, `server/server.go:82` (around `:107` and `:137`) | needs cedar |
-| `collector.update` (ack) | internal | `ackUpdateHandler`, `server/server.go:179` (around `:202`) | needs cedar |
-| `collector.store.flush` with **links** to buffered update spans | internal | `flushLocked`, `store/batch.go:441`; links collected in `enqueue` (`:304`) | span lands now; links need cedar |
-| `collector.forward` | client | `viewHost.run`, `server/forward.go:95` | needs cedar client side |
+| `cedar.server` for the traced command | server | `tracing/cedarhook`, set as `Server.TraceCommand` in `cmd/golang-collector/main.go:159` | landed |
+| `collector.update` | internal | `updateHandler`, `server/server.go:82`, around the store calls | landed |
+| `collector.update` (ack) | internal | `ackUpdateHandler`, `server/server.go:194`, around `store.DurableUpdate` | landed |
+| `collector.store.flush` with **links** to buffered update spans | internal | `flushLocked`, `store/batch.go:452`; links from `flushLinks` (`:507`), collected in `enqueue` (`:310`) | landed |
+| `collector.forward` | client | `viewHost.send`, `server/forward.go:126` | landed |
 
-Updates are never locally rooted. Their spans exist only when a trusted sender
-sampled the request. See [Volume](#volume) for the limits.
+Updates are never locally rooted. Their spans exist only under the `cedar.server`
+span of a command a trusted sender sampled (`tracing.StartChild`). See
+[Volume](#volume) for the limits.
 
-`collector.update` records the ad type, the public and private ad sizes, and whether
-the ad was buffered or written directly. It records the store call's duration and
-whether it was rejected, as an error class only. It does not record the ad's
-`Name`: that is a host or user name.
+The span tree for a traced update to a collector with a view host:
+
+```
+caller's span (another process; its context rides in the CEDAR handshake)
+└─ cedar.server                      server, starts at the handshake
+   └─ collector.update               internal
+      └─ collector.forward           client, ends when the view host has the ad
+         └─ cedar.server             (on the view host, if it honours the context)
+            └─ collector.update
+collector.store.flush                its own root (or the child of a read), with a link
+                                     to each collector.update whose ad it carried
+```
+
+`collector.update` records the command, the ad type, the public and private ad
+sizes (`condor.update.bytes`, `condor.update.pvt_bytes`), whether the store
+buffered the ad (`condor.update.buffered`, set by `BufferedBackend.enqueue`) and how
+long the store calls took on the handler's goroutine (`condor.update.store_ms`). A
+store refusal of the ad, which the handler skips without dropping the connection, is
+`error.type` `rejected`, never the error's text. It does not record the ad's `Name`:
+that is a host or user name.
 
 **Flush: links, not children.** A buffered update's storage write happens in a
 flush that also carries other senders' ads, and the flush can run after the update
 span has ended. Making the flush a child of one update would misattribute it.
-Instead `PendingUpdate` gains an optional `trace.SpanContext` (set only when the
-update span is sampled, so an untraced update stores 24 zero bytes). On dedup the
-newest update wins, as it already does for the ad. `flushLocked` adds a link per
-carried context, capped at 32, with `condor.flush.links_dropped` counting the
-rest. The flush span stays its own root (sampled at the local ratio) or a child of
-the read that triggered it. Someone looking at a traced update follows its link to
-see how long its ad waited and how long the commit took. The ack path
-(`store.DurableUpdate`, `store/batch.go:745`) writes synchronously, so there the
-storage call is a plain child.
+Instead `PendingUpdate` has an optional `Span tracing.SpanRef`: the update span's
+trace and span IDs, set only when that span is sampled. It is 24 bytes, so an
+untraced update stores 24 zero bytes. (This document first said
+`trace.SpanContext`, which is larger: it carries a `TraceState`.) On dedup the
+newest update wins, as it already does for the ad. `flushLocked` starts its span
+once the batch is known and adds a link per carried span, capped at 32
+(`tracing.MaxFlushLinks`), with `condor.flush.links_dropped` counting the rest. A
+startd update with a private ad buffers two entries under one span, which get one
+link. The flush span stays its own root or a child of the read that triggered it.
+Someone looking at a traced update follows its link to see how long its ad waited
+and how long the commit took.
 
-**Forwarding.** `forwardText` and `forward` enqueue onto a per-view-host channel
-(`server/forward.go:67`, `:81`). The worker sends with a background context
-(`:55`, `:97`). `forwardItem` (`:37`) gains the update span's context. The worker
-starts `collector.forward` as a child of it (kind client, ended when `Advertise`
-returns) and passes that context to `Advertise`. A cedar client that puts the
-context in its handshake then joins the view host's spans to the same trace. The
-forward runs after the update handler has returned. A child that outlives its parent
-is normal for async work, and is clearer than a link for a one-to-one relation. A
-drop because the queue was full is recorded as an event on the update span.
+A background flush is a root, and at the default ratio of 0 a root is never
+sampled, so as first designed the flush that applied a traced update would never be
+recorded. `export.Sampler` therefore records a root that links to a sampled span
+(`linkedRoot`, under `ParentBased`, so a link never overrides an unsampled parent).
+Only the collector's own spans carry links, and only to spans recorded under a
+trusted caller's trace, so the rule cannot be driven from outside, and a flush runs
+at most once per `COLLECTOR_BATCH_WINDOW_MS`. A program that embeds the collector
+with its own provider needs the same rule in its sampler to see these flushes.
+
+The ack path (`store.DurableUpdate`, `store/batch.go:149`) writes synchronously, so
+there the storage call (a flush of what was buffered, then the write) is a plain
+child, and `condor.update.buffered` is false.
+
+**Forwarding.** `forwardText` and `forward` enqueue onto a per-view-host channel.
+`forwardItem` carries the update or invalidate span's `SpanRef` and the time it was
+queued. The worker (`viewHost.send`) starts `collector.forward` as a child of that
+span (kind client, `condor.command` and `condor.forward.wait_ms`, ended when
+`Advertise` returns) and calls `Advertise` under it with a copy of the forwarder's
+`SecurityConfig` whose `TraceContext` is `cedarhook.OutgoingTraceContext`. cedar puts
+the span's context in the forward's handshake, so a view host that honours it
+records its spans in the same trace. golang-htcondor needed no change: `Advertise`
+copies the `SecurityConfig` from its ctx and handshakes under that ctx, one
+connection per ad. An untraced forward sends exactly what it did before, with no
+copy. The forward runs after the update handler has returned. A child that outlives
+its parent is normal for async work, and is clearer than a link for a one-to-one
+relation. A drop because the queue was full is the event `collector.forward.dropped`
+on the update span.
+
+golang-htcondor's `Advertise` dials with `client.ConnectAndAuthenticate`, not the
+`ConnectAndAuthenticateWithConfig` form that takes cedar's client
+`ClientConfig.TraceCommand`, so `collector.forward` does not have the dial route,
+resumed-or-full handshake and byte counts that hook reports. See
+[Left for later](#left-for-later).
 
 ### Invalidations (INVALIDATE_\*)
 
-`collector.invalidate` (internal) in `invalidateHandler`, `server/server.go:642`,
-around `st.Invalidate` (`:662`, `:666`) and the forward (`:671`). It records whether
-the invalidation was by key or by constraint (never the constraint) and how many ads
-it removed. Invalidations deferred behind a flush (`applyInvalidations`,
-`store/batch.go:541`) are counted on the flush span (`condor.flush.invalidations`,
-lands now) and linked to their invalidate spans the same way updates are.
+`collector.invalidate` (internal) in `invalidateHandler`, `server/server.go:668`,
+around `st.Invalidate` and the forward, under the same rule as `collector.update`:
+only inside a trusted sender's sampled trace. It records whether the invalidation was
+by key or by constraint (`condor.invalidate.by`, never the constraint) and how many
+ads it removed (`condor.invalidate.removed`). An invalidation the store defers behind
+a flush while it is stalled (`BufferedBackend.Invalidate`, `store/batch.go:974`) sets
+`condor.invalidate.deferred`, reports 0 removed (the count is not known yet), is
+counted on the flush span (`condor.flush.invalidations`) and is linked from it the
+same way updates are. Its forward is a `collector.forward` child, as for updates.
 
 ### Watch (WatchAds)
 
 A subscription lives as long as the client does, so a span over it would last for
-hours. `watchHandler` (`server/watch.go:25`) gets a short `collector.watch.subscribe`
-span covering the subscribe call (`:53`) only, and nothing per event (`:76`).
+hours. `watchHandler` (`server/watch.go:27`) gets a short `collector.watch.subscribe`
+span covering the subscribe call only, and nothing per event. It is kind server
+when the collector roots it (at `COLLECTOR_OTEL_SAMPLE_RATIO`, as a query is) and
+internal under a `cedar.server` span. The handler then calls cedar's
+`Conn.FinishTrace` (`:67`), which ends the command's `cedar.server` span at the
+subscribe rather than when the subscription ends.
 
 ### Persistent DB writes
 
-All writes to storage go through `BufferedBackend.flushLocked` (`store/batch.go:438`)
+All writes to storage go through `BufferedBackend.flushLocked` (`store/batch.go:452`)
 or the direct and durable paths. On the remote backend those become dbrpc commits
 (`store/rpcbackend.go:527`, `:657`). The flush span's context reaches them, so
-htcondordb records the commits as children of the flush (lands now). The embedded
+htcondordb records the commits as children of the flush. The embedded
 `DBBackend.UpdateBatch` (`store/dbbackend.go:41`) is in-process: the flush span is
 its span.
 
 Expiry (`collector.go:196`, `:204`) runs every `COLLECTOR_UPDATE_INTERVAL`
 (15 minutes by default). It is a cheap candidate for a locally rooted
-`collector.store.expire` span with the count removed. It is left for a follow-up
-because nothing has needed it yet.
+`collector.store.expire` span with the count removed. It is still left for a
+follow-up: it never needed cedar, and nothing has needed it yet.
 
 ## Volume
 
-**Untraced senders cost nothing.** cedar calls the hook only for a valid, sampled
-trace context, so an untraced update does no tracing work in cedar. In the collector
-every span site checks `tracing.Enabled()`, one atomic load, before doing anything.
+**Untraced senders cost nothing.** With tracing off the server has no hook
+(`startTracing` returns nil), and cedar then does nothing per command: it does not
+even read the `TraceParent` attribute. With tracing on, cedar calls the hook for
+*every* command, traced or not (this document first assumed it would call it only for
+a valid, sampled context; see [What cedar provides](#what-cedar-provides-v0719)).
+The hook's first test is the cheap one: a command with no sampled context returns at
+once and allocates nothing (`TestHookUntracedCommandAllocatesNothing`). In the
+collector every span site checks `tracing.Enabled()`, one atomic load, and the update
+and invalidate sites then check for a sampled span on ctx, before building anything:
+an untraced update allocates nothing more than it did
+(`TestUpdateSpanSitesAllocateNothingUntraced`, `TestUntracedEnqueueNoTracingWork`).
 `relay` measures nothing unless its span is recording.
 
 **A traced daemon that sends many updates** is bounded at three levels:
 
 1. **One span per handshake, not per command.** Because trace context comes only
    with a handshake, only the first command on a kept-alive connection is traced.
-   Follow-on commands on that session are counted, not spanned: the cedar server
-   span gets a `condor.cedar.follow_on_commands` count when cedar reports it, and
-   Prometheus has the rest. A view-host feed of thousands of updates per second down
-   one socket produces one span when it connects, not thousands. A daemon that opens
-   a new connection per update (resuming its cached session each time) produces one
-   span per update. That is the case the
-   next two limits are for.
-2. **Trusted senders only** (`COLLECTOR_OTEL_TRUSTED_PEERS`, as in htcondordb). A
-   context from anyone else is ignored. Without this, any startd that can advertise
-   could make the collector export spans of its choosing.
+   Follow-on commands on that session are counted, not spanned. cedar calls the hook
+   for each follow-on with `FollowOn` set; the hook declines it and counts it in
+   `condor_collector_trace_declined_total{reason="follow_on"}`. The first command's
+   `cedar.server` span records `condor.cedar.keep_alive` when its handler kept the
+   connection open. (This document first asked for a follow-on count on that span.
+   cedar cannot report one: the first command's result is delivered when its handler
+   returns, before any follow-on has run, and its span has ended by then.) A
+   view-host feed of thousands of updates per second down one socket produces one
+   span when it connects, not thousands. A daemon that opens a new connection per
+   update (resuming its cached session each time) produces one span per update.
+   That is the case the next two limits are for.
+2. **Trusted senders only.** cedar trusts a context only from a session that
+   authenticated its peer and is encrypted (`TracedCommand.Trusted`); the collector
+   further requires the peer to be in `COLLECTOR_OTEL_TRUSTED_PEERS`, as htcondordb
+   does. A context from anyone else is ignored (`reason="untrusted"` or
+   `reason="peer"`). Without this, any startd that can advertise could make the
+   collector export spans of its choosing.
 3. **A rate cap on remote-parented update and invalidate spans**
    (`COLLECTOR_OTEL_MAX_UPDATE_SPANS`, per second, token bucket, default 100).
    Over the cap the hook declines and the update is served untraced. The declines
    are counted in `condor_collector_trace_declined_total{reason="rate"}`. This keeps a
    misconfigured, fully sampled pool from turning the collector into a span firehose.
    Queries are not capped: their rate is low and their spans are the valuable ones.
+   0 traces no update or invalidation; a negative value is no cap.
 
 **Per-command opt-out.** `COLLECTOR_OTEL_UNTRACED_COMMANDS` lists command names
-(e.g. `UPDATE_STARTD_AD`) whose trace context is ignored, for a site that traces its
-schedds and wants nothing from startds. The default is empty, because limits 1 to 3
-already bound the volume.
+(e.g. `UPDATE_STARTD_AD`, case-insensitive) whose trace context is ignored, for a site
+that traces its schedds and wants nothing from startds (`reason="command"`). The
+default is empty, because limits 1 to 3 already bound the volume. Commands outside
+the collector protocol that share the command socket (DC_\*, the embedded CCB's and
+negotiator's) are never spanned by this hook. A CCB registration lasts days, and
+golang-ccb does not yet end its command early with `Conn.FinishTrace`.
 
 **Counting instead of spans** is the answer for everything high-volume that is not
 a traced request: per-command rates and latencies stay in Prometheus
@@ -204,7 +277,7 @@ Every value is a fixed name, a count, a size, a duration or a boolean. Keys are 
 
 | Key | On | Meaning |
 | --- | --- | --- |
-| `condor.command` | query, update, invalidate | command name from the collector's table (`server/commands.go:47`) |
+| `condor.command` | query, update, invalidate | command name from the collector's table (`server/commands.go:94`) |
 | `condor.ad_type` | query/table, update | table name (`Startd`, `Submitter`, ...) |
 | `condor.query.targets` | multi-query | number of target types named |
 | `condor.query.constraint_present` | query/table | whether a non-trivial constraint was given |
@@ -216,9 +289,20 @@ Every value is a fixed name, a count, a size, a duration or a boolean. Keys are 
 | `condor.query.bytes` | query/table | rendered ad bytes sent (before CEDAR framing and encryption; 0 per ad on the materialized path, which renders inside the encoder) |
 | `condor.query.match_ms`, `write_ms`, `first_ad_ms` | query/table | time waiting on the store, time writing to the client, time to first ad |
 | `condor.flush.ads`, `condor.flush.invalidations` | flush | batch size |
-| `condor.update.bytes`, `condor.update.pvt_bytes`, `condor.update.buffered` | update (with cedar) | ad sizes, path taken |
-| `condor.cedar.*` | cedar server span (with cedar) | auth method, resumed or full handshake, encrypted, follow-on count |
-| `error.type` | any | `error`, `canceled` or `deadline_exceeded`; the error text is never recorded |
+| `condor.flush.links_dropped` | flush | links left out past the cap of 32 |
+| `condor.update.bytes`, `condor.update.pvt_bytes` | update | ad sizes, in wire text |
+| `condor.update.buffered` | update | the store queued the ad for a later flush (linked) rather than writing it |
+| `condor.update.store_ms` | update | time in the store calls on the handler's goroutine |
+| `condor.invalidate.by` | invalidate | `key` or `constraint` |
+| `condor.invalidate.removed`, `condor.invalidate.deferred` | invalidate | ads removed (0 when deferred), and whether the store deferred it behind a flush |
+| `condor.forward.wait_ms` | forward | time the ad waited in the view host's queue |
+| `condor.cedar.auth_method` | cedar server span | negotiated method (`FS`, `TOKEN`, `SSL`, ...) |
+| `condor.cedar.authenticated`, `condor.cedar.encrypted` | cedar server span | the session's properties |
+| `condor.cedar.resumed` | cedar server span | resumed session rather than a full handshake |
+| `condor.cedar.handshake_ms` | cedar server span | the handshake's duration (the span starts when it did) |
+| `condor.cedar.keep_alive` | cedar server span | the handler kept the connection for follow-on commands |
+| `condor.cedar.bytes_sent`, `condor.cedar.bytes_received` | cedar server span | bytes exchanged while the command ran, handshake excluded |
+| `error.type` | any | `error`, `canceled` or `deadline_exceeded`; on the cedar server span `denied` for a refused command; on an update `rejected` for an ad the store refused; the error text is never recorded |
 
 The following never go into a span:
 
@@ -232,18 +316,22 @@ The following never go into a span:
 
 `server/tracing_test.go` writes a marker value into the ads and into the constraint
 and fails if either appears in any span attribute, event or status. Adding a
-constraint-valued attribute makes it fail.
+constraint-valued attribute makes it fail. `server/tracing_cedar_test.go` does the
+same over real CEDAR connections for every span above, and also fails if any span
+name, attribute key or value, event or link attribute contains the peer's
+authenticated identity or an address (`assertPrivate`). `tracing/cedarhook` reads
+`Negotiation.User` for the trusted-peer check and records only the method name.
 
 ## Configuration
 
 | Knob | Default | Status | Meaning |
 | --- | --- | --- | --- |
-| `COLLECTOR_OTEL_ENDPOINT` | empty (off) | **lands now** | OTLP/HTTP base URL; `/v1/traces` is appended |
-| `COLLECTOR_OTEL_SAMPLE_RATIO` | `0` | **lands now** | fraction of locally rooted traces recorded (queries, background flushes; never updates). 0 is `ParentBased(NeverSample)`, htcondordb's sampler |
-| `COLLECTOR_OTEL_TOKEN_FILE` | empty | **lands now** | bearer token for the endpoint, read at startup with `droppriv.OpenAsRoot` |
-| `COLLECTOR_OTEL_TRUSTED_PEERS` | empty | with cedar | identities whose trace context is honoured, compared with `authz.SameUser`, no wildcards |
-| `COLLECTOR_OTEL_MAX_UPDATE_SPANS` | `100` | with cedar | per-second cap on remote-parented update and invalidate spans |
-| `COLLECTOR_OTEL_UNTRACED_COMMANDS` | empty | with cedar | command names whose trace context is ignored |
+| `COLLECTOR_OTEL_ENDPOINT` | empty (off) | landed | OTLP/HTTP base URL; `/v1/traces` is appended |
+| `COLLECTOR_OTEL_SAMPLE_RATIO` | `0` | landed | fraction of locally rooted traces recorded (queries, background flushes; never updates). 0 is `ParentBased(NeverSample)`, htcondordb's sampler, plus the rule that a root linking to a sampled span is recorded |
+| `COLLECTOR_OTEL_TOKEN_FILE` | empty | landed | bearer token for the endpoint, read at startup with `droppriv.OpenAsRoot` |
+| `COLLECTOR_OTEL_TRUSTED_PEERS` | empty | landed | identities whose trace context is honoured, compared with `authz.SameUser`, no wildcards; empty honours none (logged as a warning) |
+| `COLLECTOR_OTEL_MAX_UPDATE_SPANS` | `100` | landed | per-second cap on remote-parented update and invalidate spans; 0 none, negative no cap |
+| `COLLECTOR_OTEL_UNTRACED_COMMANDS` | empty | landed | collector command names whose trace context is ignored |
 
 These follow `HTCONDORDB_OTEL_*` and `HTTP_API_OTEL_*`. The default ratio is 0,
 unlike the API server's 0.1, because the collector is not a front door for people:
@@ -262,105 +350,139 @@ the two should move to one shared package.
 A bad value in any of these knobs is logged and the collector runs untraced.
 Tracing is observability, and it must not stop a pool's central daemon from starting.
 
-## What the collector needs from cedar
+## What cedar provides (v0.7.19)
 
-The collector keeps OpenTelemetry out of cedar. It needs the following.
+This section first listed what the collector needed from cedar. cedar v0.7.19
+provides all of it, in a different shape in several places. What it provides, and
+where it differs from the request:
 
-**Server side**
+**Server side** (`server/trace.go`, `rpctrace/`)
 
-1. **The caller's trace context in the handler's `context.Context`.** Provide
-   `cedar.ContextWithTraceContext` / `TraceContextFromContext`, with a type laid out
-   as dbrpc's: `TraceID [16]byte`, `SpanID [8]byte`, `Flags byte`. Then the collector
-   builds the remote parent with array copies, and its handler spans,
-   `collector.store.flush` children and dbrpc propagation all nest under the caller.
-   This is the one hard requirement. dbrpc's hook cannot replace the handler's
-   context, which is why htcondordb's spans are siblings of its handler work.
-2. **A hook called once per traced command, before the handler, that can replace the
-   context**:
-
-   ```go
-   TraceRequest func(ctx context.Context, req TracedRequest) (context.Context, func(TraceResult))
-   ```
-
-   It is called only when the context is valid and sampled, so an untraced command
-   costs nothing. Returning `(ctx, nil)` declines. The collector declines for an
-   untrusted peer, an opted-out command, or the rate cap. Otherwise it returns a
-   context holding its cedar server span. If cedar prefers the narrower
-   `func(ctx, TracedRequest) func(TraceResult)`, item 1 still lets the collector
-   parent its spans. The cedar span is then a sibling, as in htcondordb.
-3. **`TracedRequest`** with what the hook needs to decide and to label the span:
-   - `Command int`;
-   - `Trace TraceContext`;
-   - `User string` (`Conn.AuthorizationUser()` semantics: empty when the session did
-     not authenticate), for the trusted-peer check only;
-   - `AuthMethod string`, `Authenticated bool`, `Encrypted bool`;
-   - `SessionResumed bool` (resumed or full handshake);
-   - `HandshakeStart time.Time` and `HandshakeDuration time.Duration`, so the server
-     span starts when the connection's handshake started;
-   - `FollowOn bool`: always false today. See item 5.
-4. **`TraceResult`**, passed when the handler returns:
-   - `Outcome`: ok, error, refused (authorization denied after the handshake),
-     canceled;
-   - `KeepAlive bool`: the handler kept the connection for follow-on commands;
-   - `FollowOnCommands int`, if cedar can report on the first command's result how
-     many commands later ran on the session. Otherwise the collector counts them
-     itself.
-   - No error text.
-5. **Follow-on commands.** Their semantics must be stated. Recommended: the
-   handshake's trace context applies to the first command only. cedar must not leave
-   it in the context of later commands on the session. Otherwise every update on a
-   view-host feed would claim the same parent span, and the bound in
-   [Volume](#volume) would not hold. A per-command trace context on follow-on frames
-   would need a wire change that C++ peers do not speak. It is out of scope.
-6. **Refused commands.** The hook should also run when cedar refuses the command
-   after a sampled handshake (`commandRefusal`), with `Outcome` refused, so the
-   caller's trace shows the denial and not a gap.
+1. **The caller's trace context in the handler's `context.Context`**, as asked:
+   `rpctrace.TraceContext` (`TraceID [16]byte`, `SpanID [8]byte`, `Flags byte`,
+   dbrpc's layout) with `rpctrace.ContextWithTraceContext` and
+   `TraceContextFromContext`. They live in the `rpctrace` package, not at
+   `cedar.ContextWithTraceContext` as first written. cedar puts the context there
+   only when it trusts it (below) and only for the command its handshake carried.
+2. **A hook that can replace the handler's context**, as asked, named
+   `Server.TraceCommand func(ctx, TracedCommand) (context.Context, func(TraceResult))`
+   (first written `TraceRequest`/`TracedRequest`). Returning `(ctx, nil)` declines.
+   The returned context may only add values: one whose `Done` channel is not ctx's is
+   ignored. `trace.ContextWithSpan` adds a value, so the collector's server span does
+   reach the handler and everything under it nests. **It is called for every command
+   dispatched** (raw, authenticated, follow-on), whether or not a context arrived,
+   not only for a valid, sampled one as first assumed: most CEDAR peers are C++
+   daemons that never send a context, and cedar leaves rooting such commands to the
+   embedder's sampler. The collector's hook therefore does its own cheap
+   valid-and-sampled test first. A server with no hook does nothing per command.
+3. **`TracedCommand`** has `Command`, `Peer`, `Raw`, `FollowOn`, `Sequence`,
+   `Trace`, `Trusted`, and the session as `Negotiation *security.SecurityNegotiation`
+   rather than flat fields: `User` (cleared when the session did not authenticate),
+   `NegotiatedAuth`, `Authentication`, `Encryption`, `SessionResumed`,
+   `HandshakeStart`, `HandshakeDuration`, `AuthorizationLimits`. **`Trusted` is
+   cedar's decision**: the context is valid and the session authenticated its peer
+   and is encrypted (AES-GCM binds the cleartext handshake ad into the session's
+   integrity check, so a context rewritten in transit fails the first encrypted
+   frame). The collector narrows it with `COLLECTOR_OTEL_TRUSTED_PEERS`.
+4. **`TraceResult`** has `Class rpctrace.ErrorClass` (`ok`, `denied`, `canceled`,
+   `handler`; first written `Outcome`), `KeptOpen`, `KeepAlive`, `FinishedEarly`,
+   `BytesSent` and `BytesReceived`, and no error text. It has no follow-on count, and
+   cannot: the result is delivered when the first command's handler returns, before
+   any follow-on runs.
+5. **Follow-on commands** carry no context of their own, and cedar does not put the
+   connection's context on their ctx, as recommended. Unlike the recommendation,
+   cedar still calls the hook for each one (`FollowOn`, `Sequence` from 1) and
+   reports the connection's context in `Trace`, suggesting the embedder record it as
+   a link. The collector declines them and counts them instead, to keep the bound in
+   [Volume](#volume).
+6. **Refused commands** are reported, as asked, with `Class` `denied`, whether the
+   handshake or dispatch refused them. The hook is called after the refusal, so the
+   collector starts every `cedar.server` span at `Negotiation.HandshakeStart`.
+7. **`Conn.FinishTrace`**, not asked for, ends a command's report early for a
+   handler that serves its connection for its whole life. The watch handler uses it.
 
 **Client side (forwarding)**
 
-7. **A way to send the trace context from ctx in the handshake**, e.g.
-   `SecurityConfig.TraceContext func(context.Context) (TraceContext, bool)`, called
-   on the dialing goroutine, sent only when sampled, like
-   `dbrpc.WithTraceContext`. The collector's view-host forwarder goes through
-   golang-htcondor `Collector.Advertise` (`server/forward.go:97`), so golang-htcondor
-   has to pass the option through. A resumed session sends a context too, since
-   every new connection still has a short handshake.
+8. **`SecurityConfig.TraceContext func(context.Context) (rpctrace.TraceContext, bool)`**,
+   as asked: called once per handshake with the handshake's ctx, sent only when valid
+   and sampled, on full and resumed handshakes alike. golang-htcondor did not need to
+   pass anything through: it copies the `SecurityConfig` from ctx for each dial.
+   cedar also has `ClientConfig.TraceCommand`, a client-side hook with the dial route,
+   negotiation and byte counts, which golang-htcondor's `Advertise` does not use.
 
-**Wire compatibility.** The trace-context attribute in the security ClassAd must be
-one that C++ daemons ignore. That is cedar's to verify against the C++ negotiation
-code. The Go server must ignore it from untrusted peers, which is the hook's
-decline.
+**Wire compatibility.** The context is the string attribute `TraceParent` in the
+client's security ad. cedar checked that C++ daemons ignore it
+(`protocol/RPC_TRACING.md`, with an integration test against a real C++ collector).
+C++ HTCondor does not send it, so a C++ daemon's update or a C++ view-host feed is
+never remote-parented.
 
-## Plugging in when cedar lands
+## How it is plugged in
 
-- `cmd/golang-collector/main.go`: parse `COLLECTOR_OTEL_TRUSTED_PEERS`,
-  `_MAX_UPDATE_SPANS` and `_UNTRACED_COMMANDS`, build the hook in a new
-  `tracing/cedarhook` (the only package that imports both cedar's trace types and
-  OpenTelemetry), and set it on `srv` next to `startTracing` (`main.go:109`).
-- Handlers: `startQuerySpan` already picks its kind with `tracing.ServerKind`,
-  which returns internal under a local server span and server under a bare remote
-  context. Queries therefore need no change for either form of item 1 or 2. The
-  update, invalidate and watch spans above are added in the handlers, and
-  `PendingUpdate` and `forwardItem` gain their span-context fields.
+- `cmd/golang-collector/tracing.go`: `startTracing` parses
+  `COLLECTOR_OTEL_TRUSTED_PEERS`, `_MAX_UPDATE_SPANS` and `_UNTRACED_COMMANDS`
+  (`traceHookConfig`) and returns the hook from `tracing/cedarhook`, the only package
+  that imports both cedar's trace types and OpenTelemetry, or nil when tracing is off
+  or a knob is unusable. `main.go` sets it as the server's `TraceCommand`, which the
+  embedded CCB and negotiator share.
+- Handlers: `startQuerySpan` picks its kind with `tracing.ServerKind`, so a query
+  under the hook's span is internal and needed no change. The update and invalidate
+  handlers start their spans with `tracing.StartChild`, which starts nothing without
+  a sampled span on ctx. `PendingUpdate`, `pendingInvalidate` and `forwardItem` carry
+  a `tracing.SpanRef`.
 - The embeddable `collector.Collector` takes no new configuration. A host daemon
-  installs its own provider, calls `tracing.SetEnabled(true)`, and sets the hook on
-  its own cedar server.
+  installs its own provider (with the link rule above if it wants flushes recorded),
+  calls `tracing.SetEnabled(true)`, and sets `cedarhook.Hook(...)` as its own cedar
+  server's `TraceCommand`. Its forwarder propagates context with no further setup.
 
-## What lands now
+## What landed
+
+With this document (no cedar needed):
 
 - `tracing/`: span helpers on the OpenTelemetry API only (`Start`, `SetError`,
   `ServerKind`, `DBRPCTraceContext`, attribute keys), zero-cost when off.
 - `tracing/export/`: the OTLP/HTTP provider, sampler and endpoint resolution, and
   `ReadTokenFile` (`droppriv.OpenAsRoot`, mode and owner checks). Kept apart so a
   program embedding the collector library does not link an exporter.
-- `cmd/golang-collector/tracing.go`: the three knobs above, off by default; a bad
-  value is logged and leaves tracing off.
+- `cmd/golang-collector/tracing.go`: the three knobs, off by default; a bad value is
+  logged and leaves tracing off.
 - `collector.query` and `collector.query.table` spans; the `collector.store.flush`
   span; dbrpc trace propagation to htcondordb (classad modules v0.44.1 → v0.45.0 for
   `dbrpc.WithTraceContext`).
-- Tests: attribute content and the leak guard (`server/tracing_test.go`), flush
-  parentage (`store/tracing_test.go`), sampler, endpoint and token-file rules
-  (`tracing/export/export_test.go`).
+
+With cedar v0.7.19:
+
+- `tracing/cedarhook`: the `cedar.server` span, the trust, peer, command and rate
+  checks, `condor_collector_trace_declined_total`, and `OutgoingTraceContext`.
+- `tracing/`: `StartChild`, `InSampledTrace`, `Annotate`, `SpanRef`, the update,
+  invalidate, forward and `condor.cedar.*` keys.
+- `collector.update` (plain and ack), `collector.invalidate`, `collector.forward`
+  with context propagation to the view host, `collector.watch.subscribe`; flush links
+  to buffered updates and deferred invalidations; the link rule in `export.Sampler`.
+- The three `with cedar` knobs.
+- Tests: `tracing/cedarhook/cedarhook_test.go` (span shape, every decline reason,
+  the rate cap, no allocation for untraced commands); `server/tracing_cedar_test.go`
+  (over real FS-authenticated, AES-encrypted CEDAR connections: the update, ack,
+  invalidate, query and watch span trees, flush links, the forward hop into a second
+  collector, untrusted and unlisted callers parenting nothing, the leak guard, and no
+  allocation at the update span sites when untraced); `store/tracing_test.go` (links,
+  the cap, dedup, deferred invalidations, enqueue allocations);
+  `tracing/export/export_test.go` (the link rule); `cmd/golang-collector/tracing_test.go`
+  (the knobs, and no hook when tracing is off).
+
+## Left for later
+
+- `collector.store.expire`: never needed cedar, and nothing has needed it yet.
+- Links for untrusted contexts. cedar suggests recording an untrusted context, and
+  a follow-on command's connection context, as a span link. The collector ignores
+  both: updates are never locally rooted, so there is no span to put the link on,
+  and a query from an untrusted tracer is rare. A locally rooted query span could
+  link to its caller's untrusted context later if someone wants it.
+- Dial facts on `collector.forward`. They need golang-htcondor's `Advertise` to dial
+  with `ConnectAndAuthenticateWithConfig` and accept a `ClientConfig.TraceCommand`;
+  until then the forward span records the command, the queue wait and the outcome.
+- Tracing the embedded CCB's and negotiator's commands on the shared socket. CCB
+  needs golang-ccb to call `Conn.FinishTrace` after a registration is answered; the
+  negotiator's cycle is a separate design.
 
 ## Open questions
 

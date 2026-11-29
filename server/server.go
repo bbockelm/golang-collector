@@ -103,9 +103,22 @@ func updateHandler(st store.Backend, t store.AdType, cmd int, fwd *Forwarder) ce
 				pvt, havePvt = p, true
 			}
 		}
+		// A collector.update span, only when a trusted sender traced this command
+		// (see tracing/cedarhook); an untraced update allocates nothing here.
+		ctx, span := startUpdateSpan(ctx, cmd, t)
+		defer span.End()
+		var storeTime time.Duration
+		var storeErr error
+		defer func() { finishUpdate(span, text, len(pvt), storeTime, storeErr) }()
+		if span.IsRecording() {
+			// A BufferedBackend that queues the ad says so (store.enqueue).
+			span.SetAttributes(tracing.AttrUpdateBuffered.Bool(false))
+		}
+
 		start := time.Now()
 		uerr := st.UpdateOldText(ctx, t, text)
 		elapsed := time.Since(start)
+		storeTime, storeErr = elapsed, uerr
 		store.ObserveUpdate("public", elapsed)
 		store.MaybeLogSlow("update", elapsed, "type", t.String(), "name", store.AdName(text))
 		if uerr != nil {
@@ -131,11 +144,13 @@ func updateHandler(st store.Backend, t store.AdType, cmd int, fwd *Forwarder) ce
 		// private ad -- claim ids must not leak to a monitoring collector). Only a
 		// stored (well-formed) ad is forwarded, so a bad ad cannot poison the
 		// downstream collector.
-		fwd.forwardText(cmd, text)
+		fwd.forwardText(ctx, cmd, text)
 		if havePvt {
 			pstart := time.Now()
 			perr := st.UpdatePvt(ctx, text, pvt)
 			elapsed := time.Since(pstart)
+			storeTime += elapsed
+			storeErr = perr
 			store.ObserveUpdate("private", elapsed)
 			store.MaybeLogSlow("update-pvt", elapsed, "type", t.String(), "name", store.AdName(text))
 			if perr != nil {
@@ -199,10 +214,21 @@ func ackUpdateHandler(st store.Backend, t store.AdType, fwd *Forwarder) cedarser
 		if t == store.StartdAd {
 			_, _ = msg.GetClassAdRaw(ctx)
 		}
-		if err := store.DurableUpdate(ctx, st, t, text); err != nil {
+		// The ack path writes synchronously, so the store's work (a flush of what was
+		// buffered, then the write) is a plain child of this span, not a link.
+		ctx, span := startUpdateSpan(ctx, commands.UPDATE_STARTD_AD_WITH_ACK, t)
+		defer span.End()
+		start := time.Now()
+		err = store.DurableUpdate(ctx, st, t, text)
+		if span.IsRecording() {
+			span.SetAttributes(tracing.AttrUpdateBuffered.Bool(false))
+			finishUpdate(span, text, 0, time.Since(start), nil)
+			tracing.SetError(span, err)
+		}
+		if err != nil {
 			return err
 		}
-		fwd.forwardText(commands.UPDATE_STARTD_AD, text)
+		fwd.forwardText(ctx, commands.UPDATE_STARTD_AD, text)
 		ack := message.NewMessageForStream(c.Stream)
 		if err := ack.PutInt32(ctx, 1); err != nil {
 			return err
@@ -658,17 +684,24 @@ func invalidateHandler(st store.Backend, t store.AdType, cmd int, fwd *Forwarder
 			return err
 		}
 		constraint, _, _ := parseQuery(ad)
+		// A collector.invalidate span, only when a trusted sender traced this command.
+		ctx, span := startInvalidateSpan(ctx, cmd, t, constraint != "")
+		defer span.End()
+		var removed int
 		if constraint == "" {
-			if _, err := st.Invalidate(ctx, t, "", ad); err != nil {
-				return err
-			}
+			removed, err = st.Invalidate(ctx, t, "", ad)
 		} else {
-			if _, err := st.Invalidate(ctx, t, constraint, nil); err != nil {
-				return err
-			}
+			removed, err = st.Invalidate(ctx, t, constraint, nil)
+		}
+		if span.IsRecording() {
+			span.SetAttributes(tracing.AttrInvalidateRemoved.Int(removed))
+			tracing.SetError(span, err)
+		}
+		if err != nil {
+			return err
 		}
 		// Relay the invalidation so view collectors drop the same ads.
-		fwd.forward(cmd, ad)
+		fwd.forward(ctx, cmd, ad)
 		return nil
 	}
 }

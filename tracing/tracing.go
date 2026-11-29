@@ -67,9 +67,57 @@ const (
 	AttrFlushAds = attribute.Key("condor.flush.ads")
 	// AttrFlushInvalidations is how many deferred invalidations a flush applied.
 	AttrFlushInvalidations = attribute.Key("condor.flush.invalidations")
+	// AttrFlushLinksDropped is how many buffered updates' span links a flush left
+	// out past MaxFlushLinks.
+	AttrFlushLinksDropped = attribute.Key("condor.flush.links_dropped")
+	// AttrUpdateBytes is the size of an update's public ad, in wire text.
+	AttrUpdateBytes = attribute.Key("condor.update.bytes")
+	// AttrUpdatePvtBytes is the size of the private ad a startd sent with its
+	// public one; 0 when it sent none.
+	AttrUpdatePvtBytes = attribute.Key("condor.update.pvt_bytes")
+	// AttrUpdateBuffered reports that the store queued the update for a later
+	// flush, which links back to the update's span, rather than writing it on the
+	// handler's goroutine.
+	AttrUpdateBuffered = attribute.Key("condor.update.buffered")
+	// AttrUpdateStoreMS is the time the store call took on the handler's goroutine.
+	AttrUpdateStoreMS = attribute.Key("condor.update.store_ms")
+	// AttrInvalidateBy is how an invalidation named its ads: "key" (one ad) or
+	// "constraint". The constraint itself is never recorded.
+	AttrInvalidateBy = attribute.Key("condor.invalidate.by")
+	// AttrInvalidateRemoved is how many ads an invalidation removed. 0 for one the
+	// store deferred, whose count is not yet known.
+	AttrInvalidateRemoved = attribute.Key("condor.invalidate.removed")
+	// AttrInvalidateDeferred reports that the store queued the invalidation behind
+	// a flush, which links back to the invalidation's span.
+	AttrInvalidateDeferred = attribute.Key("condor.invalidate.deferred")
+	// AttrForwardWaitMS is how long a forwarded ad waited in the view host's queue.
+	AttrForwardWaitMS = attribute.Key("condor.forward.wait_ms")
+	// AttrCedarAuthMethod is the authentication method the session negotiated
+	// (FS, TOKEN, SSL, ...), or empty for none.
+	AttrCedarAuthMethod = attribute.Key("condor.cedar.auth_method")
+	// AttrCedarAuthenticated reports that the session authenticated its peer.
+	AttrCedarAuthenticated = attribute.Key("condor.cedar.authenticated")
+	// AttrCedarEncrypted reports that the session is encrypted.
+	AttrCedarEncrypted = attribute.Key("condor.cedar.encrypted")
+	// AttrCedarResumed reports that the command resumed a cached session rather
+	// than running a full handshake.
+	AttrCedarResumed = attribute.Key("condor.cedar.resumed")
+	// AttrCedarHandshakeMS is how long the command's security handshake took.
+	AttrCedarHandshakeMS = attribute.Key("condor.cedar.handshake_ms")
+	// AttrCedarKeepAlive reports that the handler kept the connection open for
+	// follow-on commands, which carry no trace context and are not spanned.
+	AttrCedarKeepAlive = attribute.Key("condor.cedar.keep_alive")
+	// AttrCedarBytesSent and AttrCedarBytesReceived are the bytes exchanged while
+	// the command ran, its handshake excluded.
+	AttrCedarBytesSent     = attribute.Key("condor.cedar.bytes_sent")
+	AttrCedarBytesReceived = attribute.Key("condor.cedar.bytes_received")
 	// AttrErrorType is a coarse error class; an error's text is never recorded.
 	AttrErrorType = attribute.Key("error.type")
 )
+
+// MaxFlushLinks caps the span links one store flush records to buffered updates
+// and deferred invalidations; the rest are counted in AttrFlushLinksDropped.
+const MaxFlushLinks = 32
 
 var enabled atomic.Bool
 
@@ -145,4 +193,77 @@ func DBRPCTraceContext(ctx context.Context) (dbrpc.TraceContext, bool) {
 		SpanID:  sc.SpanID(),
 		Flags:   byte(sc.TraceFlags()),
 	}, true
+}
+
+// StartChild is Start for a span that exists only inside a trace someone else
+// sampled: with no sampled span on ctx it starts nothing and returns ctx and a span
+// that records nothing, without allocating. Ad updates and invalidations use it.
+// They arrive by the thousand per second, so the collector never roots a trace for
+// one; it records one only when a trusted sender traced it (see
+// tracing/cedarhook).
+//
+// A caller that builds attributes for the span checks InSampledTrace first, so the
+// untraced path does not build them.
+func StartChild(ctx context.Context, name string, kind trace.SpanKind, opts ...trace.SpanStartOption) (context.Context, trace.Span) {
+	if !InSampledTrace(ctx) {
+		return ctx, noSpan
+	}
+	return otel.GetTracerProvider().Tracer(Scope).Start(ctx, name, append(opts, trace.WithSpanKind(kind))...)
+}
+
+// InSampledTrace reports whether tracing is on and ctx carries a sampled span: whether
+// StartChild would start one.
+func InSampledTrace(ctx context.Context) bool {
+	return Enabled() && trace.SpanContextFromContext(ctx).IsSampled()
+}
+
+// NoSpan is the span that records nothing, which Start and StartChild return when
+// they start none.
+func NoSpan() trace.Span { return noSpan }
+
+// Annotate sets attrs on the span ctx carries, if it is recording. The store uses it
+// to say which path an update or invalidation took (AttrUpdateBuffered,
+// AttrInvalidateDeferred) on the handler's span. Off, it is one atomic load.
+func Annotate(ctx context.Context, attrs ...attribute.KeyValue) {
+	if !Enabled() {
+		return
+	}
+	if span := trace.SpanFromContext(ctx); span.IsRecording() {
+		span.SetAttributes(attrs...)
+	}
+}
+
+// SpanRef identifies a sampled span compactly, for work queued now and done later
+// under a different span: a buffered update or a deferred invalidation, which the
+// flush that applies it links to, and an ad queued for a view host, whose forward
+// is the update's child. The zero value is no span. It is 24 bytes, so a queue entry
+// that carries none pays only that.
+type SpanRef struct {
+	TraceID trace.TraceID
+	SpanID  trace.SpanID
+}
+
+// RefFromContext is the SpanRef of the sampled span ctx carries, or the zero SpanRef
+// when there is none or tracing is off (one atomic load).
+func RefFromContext(ctx context.Context) SpanRef {
+	if !Enabled() {
+		return SpanRef{}
+	}
+	sc := trace.SpanContextFromContext(ctx)
+	if !sc.IsSampled() {
+		return SpanRef{}
+	}
+	return SpanRef{TraceID: sc.TraceID(), SpanID: sc.SpanID()}
+}
+
+// IsValid reports whether r names a span.
+func (r SpanRef) IsValid() bool { return r.TraceID.IsValid() && r.SpanID.IsValid() }
+
+// SpanContext is the sampled span context r names.
+func (r SpanRef) SpanContext() trace.SpanContext {
+	return trace.NewSpanContext(trace.SpanContextConfig{
+		TraceID:    r.TraceID,
+		SpanID:     r.SpanID,
+		TraceFlags: trace.FlagsSampled,
+	})
 }

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"iter"
 	"log/slog"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -31,6 +32,10 @@ type PendingUpdate struct {
 	Text    string // old-ClassAd wire text (ordinary ad, or the public ad when Pvt)
 	PvtText string // the startd private ad text (only when Pvt)
 	Pvt     bool
+	// Span is the sampled collector.update span that buffered this update, which the
+	// flush that applies it links to; zero for an untraced update. On dedup the
+	// newest update wins, its Span with it.
+	Span tracing.SpanRef
 }
 
 // dedupKey identifies the ad a PendingUpdate targets, so repeated updates to the
@@ -112,6 +117,7 @@ type pendingInvalidate struct {
 	t          AdType
 	constraint string
 	keyAd      *classad.ClassAd
+	span       tracing.SpanRef // the sampled collector.invalidate span that queued it, or zero
 }
 
 // Base returns the wrapped backend, so a caller can reach an optional capability the
@@ -315,6 +321,12 @@ func (b *BufferedBackend) enqueue(ctx context.Context, p PendingUpdate) error {
 	if !ok {
 		return fmt.Errorf("collector: %s ad has no Name/Machine to key on", p.Type)
 	}
+	// A traced update's storage write happens in a later flush carrying other
+	// senders' ads, so the flush links to the update's span rather than nesting under
+	// it. Untraced, or with tracing off, this is one atomic load.
+	if p.Span = tracing.RefFromContext(ctx); p.Span.IsValid() {
+		tracing.Annotate(ctx, tracing.AttrUpdateBuffered.Bool(true))
+	}
 	if b.window <= 0 {
 		b.mu.Lock()
 		b.putLocked(k, p)
@@ -433,16 +445,13 @@ func (b *BufferedBackend) tryFlush(ctx context.Context) error {
 //
 // It is traced as a collector.store.flush span: a child of the query whose read
 // triggered it (tryFlush), or, for the background writer's flushes, a new root sampled
-// at the configured ratio. Its ctx reaches the backend, so a remote database records
-// its commits under it.
+// at the configured ratio. It links to the span of each traced update and deferred
+// invalidation it carries (see flushLinks), and a root that carries one is recorded
+// whatever the ratio (export.Sampler). Its ctx reaches the backend, so a remote
+// database records its commits under it.
 func (b *BufferedBackend) flushLocked(ctx context.Context) (err error) {
 	ctx, cancel := b.flushContext(ctx)
 	defer cancel()
-	ctx, span := tracing.Start(ctx, "collector.store.flush", trace.SpanKindInternal)
-	defer func() {
-		tracing.SetError(span, err)
-		span.End()
-	}()
 
 	start := time.Now()
 	startNano := start.UnixNano()
@@ -468,6 +477,14 @@ func (b *BufferedBackend) flushLocked(ctx context.Context) (err error) {
 	b.inval = nil
 	b.observeDepthLocked()
 	b.mu.Unlock()
+
+	// The span starts once the batch is known, so its links are there for the
+	// sampler's decision.
+	ctx, span := tracing.Start(ctx, "collector.store.flush", trace.SpanKindInternal, flushLinks(batch, pend)...)
+	defer func() {
+		tracing.SetError(span, err)
+		span.End()
+	}()
 	if span.IsRecording() {
 		span.SetAttributes(
 			tracing.AttrFlushAds.Int(len(batch)),
@@ -480,6 +497,47 @@ func (b *BufferedBackend) flushLocked(ctx context.Context) (err error) {
 		err = ierr
 	}
 	return err
+}
+
+// flushLinks is the flush span's links: one to the span of each traced update in batch
+// and deferred invalidation in pend, up to tracing.MaxFlushLinks, with the number left
+// out as condor.flush.links_dropped. A startd update with a private ad buffers two
+// entries under one span, which get one link. With tracing off, or nothing traced, it
+// is nil.
+func flushLinks(batch []PendingUpdate, pend []pendingInvalidate) []trace.SpanStartOption {
+	if !tracing.Enabled() {
+		return nil
+	}
+	var refs []tracing.SpanRef
+	dropped := 0
+	add := func(r tracing.SpanRef) {
+		if !r.IsValid() || slices.Contains(refs, r) {
+			return
+		}
+		if len(refs) >= tracing.MaxFlushLinks {
+			dropped++ // may count a span twice; it is a bound, not a census
+			return
+		}
+		refs = append(refs, r)
+	}
+	for i := range batch {
+		add(batch[i].Span)
+	}
+	for i := range pend {
+		add(pend[i].span)
+	}
+	if len(refs) == 0 {
+		return nil
+	}
+	links := make([]trace.Link, len(refs))
+	for i, r := range refs {
+		links[i] = trace.Link{SpanContext: r.SpanContext()}
+	}
+	opts := []trace.SpanStartOption{trace.WithLinks(links...)}
+	if dropped > 0 {
+		opts = append(opts, trace.WithAttributes(tracing.AttrFlushLinksDropped.Int(dropped)))
+	}
+	return opts
 }
 
 // takeBufLocked empties the ad buffer, returning its contents and their keys (parallel
@@ -915,7 +973,11 @@ func (b *BufferedBackend) Get(ctx context.Context, t AdType, keyAd *classad.Clas
 // not yet known, and no caller uses it.
 func (b *BufferedBackend) Invalidate(ctx context.Context, t AdType, constraint string, keyAd *classad.ClassAd) (int, error) {
 	if b.window > 0 && b.shedding() {
-		b.queueInvalidate(pendingInvalidate{t: t, constraint: constraint, keyAd: keyAd})
+		iv := pendingInvalidate{t: t, constraint: constraint, keyAd: keyAd, span: tracing.RefFromContext(ctx)}
+		if iv.span.IsValid() {
+			tracing.Annotate(ctx, tracing.AttrInvalidateDeferred.Bool(true))
+		}
+		b.queueInvalidate(iv)
 		return 0, nil
 	}
 	if err := b.flush(ctx); err != nil {
