@@ -3,13 +3,13 @@ module github.com/bbockelm/golang-collector
 go 1.26.0
 
 require (
-	github.com/PelicanPlatform/classad v0.45.0
-	github.com/PelicanPlatform/classad/collections v0.45.0
-	github.com/PelicanPlatform/classad/db v0.45.0
-	github.com/PelicanPlatform/classad/dbrpc v0.45.0
+	github.com/PelicanPlatform/classad v0.47.2
+	github.com/PelicanPlatform/classad/collections v0.47.2
+	github.com/PelicanPlatform/classad/db v0.47.2
+	github.com/PelicanPlatform/classad/dbrpc v0.47.2
 	github.com/bbockelm/golang-ccb v0.6.1
 	github.com/htcondor/cedar v0.7.19
-	github.com/htcondor/golang-htcondor v0.26.1
+	github.com/htcondor/golang-htcondor v0.27.0
 	github.com/prometheus/client_golang v1.25.0
 	go.opentelemetry.io/otel v1.47.0
 	go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp v1.47.0
