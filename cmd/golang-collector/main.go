@@ -170,9 +170,9 @@ func run() error {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	// Optional embedded CCB server (ENABLE_CCB_SERVER), sharing this collector's
-	// command socket exactly like the C++ collector: NAT'd daemons register here
-	// and public clients reach them by connection reversal brokered through us.
+	// Embedded CCB server (ENABLE_CCB_SERVER, on by default as in the C++
+	// collector), sharing this collector's command socket: NAT'd daemons register
+	// here and public clients reach them by connection reversal brokered through us.
 	if err := maybeStartEmbeddedCCB(ctx, d, cfg, sec, srv, collectorAddr(d, ln)); err != nil {
 		return err
 	}
@@ -313,15 +313,21 @@ var ccbStreamingVersion = fmt.Sprintf(
 	ccb.StreamingMinVersion,
 )
 
+// ccbServerEnabled reports ENABLE_CCB_SERVER, which defaults to true as in the
+// C++ collector (collector.cpp: param_boolean("ENABLE_CCB_SERVER", true)).
+func ccbServerEnabled(cfg *config.Config) bool {
+	return configBool(cfg, "ENABLE_CCB_SERVER", true)
+}
+
 // maybeStartEmbeddedCCB starts an embedded CCB server on the collector's own
-// command socket when ENABLE_CCB_SERVER is set, mirroring the C++ collector. It
+// command socket unless ENABLE_CCB_SERVER is false, mirroring the C++ collector. It
 // registers the CCB handlers onto srv (so CCB commands arrive on the shared port)
 // and starts CCB background maintenance under ctx. pubAddr is the collector's
 // reachable address, used to build the "<addr>#<id>" CCB contact strings. The
 // CCB commands are authorized by srv's Authorizer, like the collector's own.
 // sec is srv's base security policy; call this before srv serves.
 func maybeStartEmbeddedCCB(ctx context.Context, d *daemon.Daemon, cfg *config.Config, sec *security.SecurityConfig, srv *cedarserver.Server, pubAddr string) error {
-	if !configBool(cfg, "ENABLE_CCB_SERVER", false) {
+	if !ccbServerEnabled(cfg) {
 		return nil
 	}
 	// Without a version of its own, cedar advertises one older than the
