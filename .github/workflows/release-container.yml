@@ -56,10 +56,40 @@ jobs:
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          # Without this, a pre-release tag is also pushed as latest.
+          flavor: latest=false
           tags: |
             type=raw,value=main-{{date 'YYYYMMDDHHmmss' tz='UTC'}},enable={{is_default_branch}}
             type=ref,event=tag
             type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-') }}
+
+      # The base has no shell, so the binary is the smoke test: it must exec,
+      # report its version, and copy itself out the way an init container
+      # uses it. It runs before anything is pushed.
+      - name: Build the amd64 image to test
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: linux/amd64
+          load: true
+          push: false
+          build-args: |
+            VERSION=${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || format('main-{0}', github.sha) }}
+          tags: golang-collector-smoke:test
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Smoke-test the amd64 image
+        run: |
+          set -euo pipefail
+          image=golang-collector-smoke:test
+          docker run --rm "${image}" -version
+          dir="$(mktemp -d)"
+          chmod 0777 "${dir}"
+          docker run --rm -v "${dir}:/out" "${image}" -install /out/htc-collector
+          test -x "${dir}/htc-collector"
+          "${dir}/htc-collector" -version
 
       - name: Build and push
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
@@ -74,19 +104,3 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
-
-      # The base has no shell, so the binary is the smoke test: it must exec,
-      # report its version, and copy itself out the way an init container
-      # uses it.
-      - name: Smoke-test the amd64 image
-        env:
-          TAGS: ${{ steps.meta.outputs.tags }}
-        run: |
-          set -euo pipefail
-          image="$(printf '%s\n' "${TAGS}" | head -n1)"
-          docker run --rm --platform linux/amd64 "${image}" -version
-          dir="$(mktemp -d)"
-          chmod 0777 "${dir}"
-          docker run --rm --platform linux/amd64 -v "${dir}:/out" "${image}" -install /out/htc-collector
-          test -x "${dir}/htc-collector"
-          "${dir}/htc-collector" -version
