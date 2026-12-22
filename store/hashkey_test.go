@@ -103,3 +103,43 @@ func TestRestartedStartdReplacesItsAd(t *testing.T) {
 		}
 	}
 }
+
+// A slot's private ad, which carries no SlotID, has its public ad's key, so it
+// expires with it.
+func TestPrivateAdExpiresWithItsSlot(t *testing.T) {
+	ctx := context.Background()
+	s := New()
+	now := int64(1000)
+	s.now = func() int64 { return now }
+	pub := "Name = \"slot1@host1\"\nMyType = \"Machine\"\nSlotID = 1\nMyAddress = \"<10.0.0.5:9618?sock=startd_1>\""
+	if err := s.UpdateOldText(ctx, StartdAd, pub); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.UpdatePvt(ctx, pub, "Capability = \"abc\""); err != nil {
+		t.Fatal(err)
+	}
+	now += 100000
+	if _, err := s.Expire(ctx); err != nil {
+		t.Fatal(err)
+	}
+	nb, _ := s.Len(ctx, StartdAd)
+	np, _ := s.Len(ctx, StartdPvtAd)
+	if nb != 0 || np != 0 {
+		t.Errorf("after expiry: %d public and %d private ads", nb, np)
+	}
+}
+
+// Only an ad named by its Machine gains the SlotID, as in C++.
+func TestSlotIDOnlyWithoutName(t *testing.T) {
+	named, _ := keyFields(StartdAd, func(a string) (string, bool) {
+		v, ok := map[string]string{attrName: "slot1@h", attrSlotID: "1", attrMyAddress: "<10.0.0.5:9618>"}[a]
+		return v, ok
+	})
+	unnamed, _ := keyFields(StartdAd, func(a string) (string, bool) {
+		v, ok := map[string]string{attrMachine: "h", attrSlotID: "1", attrMyAddress: "<10.0.0.5:9618>"}[a]
+		return v, ok
+	})
+	if string(named) != "slot1@h\x0010.0.0.5" || string(unnamed) != "h:1\x0010.0.0.5" {
+		t.Errorf("keys %q and %q", named, unnamed)
+	}
+}

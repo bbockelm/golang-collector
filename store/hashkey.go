@@ -17,7 +17,7 @@ import (
 // usable name (in which case the collector rejects the update).
 //
 // The per-table differences:
-//   - Startd: the name gains a ":<SlotID>" suffix when SlotID is present, and
+//   - Startd: an ad without a Name is named by Machine + ":<SlotID>", and
 //     the address falls back to StartdIpAddr.
 //   - Schedd/Submitter: the name gains the ScheddName (so two submitters on
 //     different schedds do not collide), and the address falls back to
@@ -60,14 +60,19 @@ func keyFields(t AdType, get func(attr string) (string, bool)) ([]byte, bool) {
 		if name, ok = get(attrMachine); !ok || name == "" {
 			return nil, false
 		}
+		// As in C++, a startd ad named only by its Machine gains its SlotID. An
+		// ad with a Name does not: the startd's private ad carries no SlotID, and
+		// must have the key of its public ad.
+		if t == StartdAd || t == StartdPvtAd {
+			if slot, ok := get(attrSlotID); ok && slot != "" {
+				name += ":" + slot
+			}
+		}
 	}
 
 	var addr string
 	switch t {
 	case StartdAd, StartdPvtAd:
-		if slot, ok := get(attrSlotID); ok && slot != "" {
-			name += ":" + slot
-		}
 		addr = hostFromAddr(firstOf(get, attrMyAddress, attrStartdIPAddr))
 	case ScheddAd, SubmitterAd:
 		if sn, ok := get(attrScheddName); ok && sn != "" {
