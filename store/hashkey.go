@@ -8,9 +8,13 @@ import (
 )
 
 // HashKey builds the identity key an ad is stored under, following the same
-// rules as the C++ collector's make*AdHashKey functions: a (name, address)
-// tuple, encoded here as name + '\0' + address. It returns false if the ad
-// carries no usable name (in which case the collector rejects the update).
+// rules as the C++ collector's make*AdHashKey functions (hashkey.cpp): a
+// (name, host) tuple, encoded here as name + '\0' + host. The host is only the
+// host part of the daemon's address, as getHostFromAddr gives it, so an ad
+// whose address changes while its host does not -- a restarted daemon's new
+// port or shared-port id, a new CCB contact -- replaces the old ad rather than
+// standing beside it until it expires. It returns false if the ad carries no
+// usable name (in which case the collector rejects the update).
 //
 // The per-table differences:
 //   - Startd: the name gains a ":<SlotID>" suffix when SlotID is present, and
@@ -18,8 +22,13 @@ import (
 //   - Schedd/Submitter: the name gains the ScheddName (so two submitters on
 //     different schedds do not collide), and the address falls back to
 //     ScheddIpAddr.
-//   - Master: address-less (name only).
-//   - everything else: (name, MyAddress).
+//   - License: (name, host of MyAddress).
+//   - Accounting: the name gains the NegotiatorName; no address.
+//   - Master, Collector, Negotiator, HAD, Storage: name only.
+//   - everything else: (name, MyAddress). For Generic this differs from C++,
+//     which keys by name alone but in a table per MyType; ads of every MyType
+//     share one table here. CkptSrvr and Grid keep their own C++ keys, which
+//     are not ported.
 func HashKey(t AdType, ad *classad.ClassAd) ([]byte, bool) {
 	return keyFields(t, func(attr string) (string, bool) {
 		if attr == attrSlotID {
@@ -59,13 +68,20 @@ func keyFields(t AdType, get func(attr string) (string, bool)) ([]byte, bool) {
 		if slot, ok := get(attrSlotID); ok && slot != "" {
 			name += ":" + slot
 		}
-		addr = firstOf(get, attrMyAddress, attrStartdIPAddr)
+		addr = hostFromAddr(firstOf(get, attrMyAddress, attrStartdIPAddr))
 	case ScheddAd, SubmitterAd:
 		if sn, ok := get(attrScheddName); ok && sn != "" {
 			name += sn
 		}
-		addr = firstOf(get, attrMyAddress, attrScheddIPAddr)
-	case MasterAd:
+		addr = hostFromAddr(firstOf(get, attrMyAddress, attrScheddIPAddr))
+	case LicenseAd:
+		a, _ := get(attrMyAddress)
+		addr = hostFromAddr(a)
+	case AccountingAd:
+		if nn, ok := get(attrNegotiatorName); ok && nn != "" {
+			name += nn
+		}
+	case MasterAd, CollectorAd, NegotiatorAd, HadAd, StorageAd:
 		addr = ""
 	default:
 		addr, _ = get(attrMyAddress)
@@ -76,6 +92,30 @@ func keyFields(t AdType, get func(attr string) (string, bool)) ([]byte, bool) {
 	key = append(key, 0)
 	key = append(key, addr...)
 	return key, true
+}
+
+// hostFromAddr is the host part of a daemon address, a port of HTCondor's
+// getHostFromAddr (internet.cpp): "<10.0.0.5:9618?sock=startd_1_2&CCBID=...>"
+// and "10.0.0.5:9618" both give "10.0.0.5", "<[2001:db8::1]:9618>" gives
+// "2001:db8::1", and an address with an '@' gives what follows it. "" gives "".
+func hostFromAddr(addr string) string {
+	if addr == "" {
+		return ""
+	}
+	s := addr
+	if end := strings.IndexByte(s, ']'); end >= 0 && (s[0] == '[' || (len(s) > 1 && s[1] == '[')) {
+		s = s[:end]
+	} else if colon := strings.IndexByte(s, ':'); colon >= 0 {
+		s = s[:colon]
+	}
+	if gt := strings.LastIndexByte(s, '>'); gt >= 0 {
+		s = s[:gt]
+	}
+	if at := strings.IndexByte(s, '@'); at >= 0 {
+		return s[at+1:]
+	}
+	s = strings.TrimPrefix(s, "<")
+	return strings.TrimPrefix(s, "[")
 }
 
 func firstOf(get func(string) (string, bool), attrs ...string) string {
@@ -92,7 +132,7 @@ var keyAttrs = func() map[string]bool {
 	m := map[string]bool{}
 	for _, a := range []string{
 		attrName, attrMachine, attrMyAddress, attrSlotID,
-		attrStartdIPAddr, attrScheddName, attrScheddIPAddr,
+		attrStartdIPAddr, attrScheddName, attrScheddIPAddr, attrNegotiatorName,
 	} {
 		m[strings.ToLower(a)] = true
 	}
