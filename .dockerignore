@@ -1,0 +1,13 @@
+.git
+.github
+.gitignore
+.golangci.yml
+Dockerfile
+.dockerignore
+/build/
+/dist/
+*.test
+*.out
+junit*.xml
+go.work
+go.work.sum

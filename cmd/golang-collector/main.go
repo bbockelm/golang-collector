@@ -9,6 +9,7 @@ import (
 	"context"
 	"flag"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -61,6 +62,7 @@ func main() {
 func run() error {
 	listen := flag.String("listen", ":9618", "fallback TCP listen address when not inheriting a shared-port endpoint")
 	showVersion := flag.Bool("version", false, "print version and exit")
+	installTo := flag.String("install", "", "copy this executable to the given path (mode 0755) and exit; an init container uses it to place htc-collector in a pod whose image does not carry it")
 	debug := flag.Bool("debug", false, "enable verbose debug logging on every destination (including the cedar security handshake); overrides COLLECTOR_DEBUG")
 	// condor_master appends these standard DaemonCore flags when it launches a
 	// daemon not in its built-in list; accept them so flag.Parse does not reject
@@ -73,6 +75,9 @@ func run() error {
 	if *showVersion {
 		fmt.Println("htc-collector", version)
 		return nil
+	}
+	if *installTo != "" {
+		return installSelf(*installTo)
 	}
 
 	cfg, err := config.NewWithOptions(config.ConfigOptions{Subsystem: "COLLECTOR", LocalName: *localName})
@@ -208,6 +213,43 @@ func run() error {
 		"listen", ln.Addr().String(), "under_master", d.UnderMaster())
 
 	return d.Serve(ctx, ln, az.Serve(srv, d.Slog()))
+}
+
+// installSelf copies the running executable to dest with mode 0755, replacing
+// any file there atomically (a temporary file in dest's directory, then a
+// rename). The release image has no shell or cp, so this is how an init
+// container copies htc-collector into a volume another container runs it from.
+func installSelf(dest string) error {
+	src, err := os.Executable()
+	if err != nil {
+		return fmt.Errorf("locating this executable: %w", err)
+	}
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = in.Close() }()
+	tmp, err := os.CreateTemp(filepath.Dir(dest), ".htc-collector-*")
+	if err != nil {
+		return err
+	}
+	defer func() { _ = os.Remove(tmp.Name()) }()
+	if _, err := io.Copy(tmp, in); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("copying %s to %s: %w", src, dest, err)
+	}
+	if err := tmp.Chmod(0o755); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp.Name(), dest); err != nil {
+		return err
+	}
+	fmt.Println("installed htc-collector", version, "at", dest)
+	return nil
 }
 
 // authzOptions configures the collector's ALLOW_/DENY_ policy: DaemonCore's
