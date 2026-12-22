@@ -133,3 +133,51 @@ func TestMultiQueryRemoteDB(t *testing.T) {
 	advertiseMultiQueryFixture(t, addr)
 	checkMultiQuery(t, addr)
 }
+
+// TestStartdDaemonAdsKeptApart: a startd's daemon ad (MyType "StartD", from
+// ENABLE_STARTD_DAEMON_AD) shares the startd table with its slot ads here, but
+// queries see the two as the C++ collector's separate tables: condor_status
+// -startd (QUERY_MULTIPLE_ADS, TargetType "StartD") gets only daemon ads, slot
+// queries (condor_status, the negotiator's "Slot" target) only slot ads, and a
+// location query (condor_drain, condor_off -startd) either.
+func TestStartdDaemonAdsKeptApart(t *testing.T) {
+	st, addr, stop := startCollector(t)
+	defer stop()
+	// A startd sends both under UPDATE_STARTD_AD, so both land in the startd
+	// table.
+	for _, ad := range []string{
+		"MyType = \"Slot\"\nName = \"slot1@host\"\nCpus = 8\nMyAddress = \"<1.2.3.4:5>\"",
+		"MyType = \"StartD\"\nName = \"host\"\nCpus = 8\nMyAddress = \"<1.2.3.4:5>\"",
+	} {
+		if err := st.UpdateOldText(context.Background(), store.StartdAd, ad); err != nil {
+			t.Fatalf("store: %v", err)
+		}
+	}
+	for _, tc := range []struct {
+		cmd   int
+		query string
+		want  string
+	}{
+		{commands.QUERY_MULTIPLE_ADS, `[MyType="Query"; TargetType="StartD"]`, "host"},
+		{commands.QUERY_MULTIPLE_ADS, `[MyType="Query"; TargetType="StartD"; StartDRequirements = Cpus > 4]`, "host"},
+		{commands.QUERY_MULTIPLE_ADS, `[MyType="Query"; TargetType="Slot"]`, "slot1@host"},
+		{commands.QUERY_MULTIPLE_ADS, `[MyType="Query"; TargetType="Machine"; Requirements = Cpus > 4]`, "slot1@host"},
+		{commands.QUERY_STARTD_ADS, `[MyType="Query"; TargetType="Machine"]`, "slot1@host"},
+		{commands.QUERY_STARTD_ADS, `[MyType="Query"; TargetType="StartD"]`, "host"},
+		{commands.QUERY_STARTD_ADS, `[MyType="Query"; TargetType="Machine"; LocationQuery=1; Requirements = Name == "host"]`, "host"},
+		{commands.QUERY_STARTD_ADS, `[MyType="Query"; TargetType="Machine"; LocationQuery=1; Requirements = Name == "slot1@host"]`, "slot1@host"},
+	} {
+		var names []string
+		ok := waitFor(5*time.Second, func() bool {
+			names = nil
+			for _, ad := range runQuery(t, addr, tc.cmd, mustAd(t, tc.query)) {
+				n, _ := ad.EvaluateAttrString("Name")
+				names = append(names, n)
+			}
+			return len(names) == 1 && names[0] == tc.want
+		})
+		if !ok {
+			t.Errorf("command %d %s returned %v, want [%s]", tc.cmd, tc.query, names, tc.want)
+		}
+	}
+}

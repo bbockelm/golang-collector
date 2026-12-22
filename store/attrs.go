@@ -12,6 +12,7 @@ const (
 	attrStartdIPAddr    = "StartdIpAddr"
 	attrScheddName      = "ScheddName"
 	attrScheddIPAddr    = "ScheddIpAddr"
+	attrNegotiatorName  = "NegotiatorName"
 	attrLastHeardFrom   = "LastHeardFrom"
 	attrClassAdLifetime = "ClassAdLifetime"
 	attrRequirements    = "Requirements"

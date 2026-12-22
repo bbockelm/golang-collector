@@ -9,6 +9,7 @@ import (
 	"context"
 	"flag"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -61,6 +62,7 @@ func main() {
 func run() error {
 	listen := flag.String("listen", ":9618", "fallback TCP listen address when not inheriting a shared-port endpoint")
 	showVersion := flag.Bool("version", false, "print version and exit")
+	installTo := flag.String("install", "", "copy this executable to the given path (mode 0755) and exit; an init container uses it to place htc-collector in a pod whose image does not carry it")
 	debug := flag.Bool("debug", false, "enable verbose debug logging on every destination (including the cedar security handshake); overrides COLLECTOR_DEBUG")
 	// condor_master appends these standard DaemonCore flags when it launches a
 	// daemon not in its built-in list; accept them so flag.Parse does not reject
@@ -73,6 +75,9 @@ func run() error {
 	if *showVersion {
 		fmt.Println("htc-collector", version)
 		return nil
+	}
+	if *installTo != "" {
+		return installSelf(*installTo)
 	}
 
 	cfg, err := config.NewWithOptions(config.ConfigOptions{Subsystem: "COLLECTOR", LocalName: *localName})
@@ -170,9 +175,9 @@ func run() error {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	// Optional embedded CCB server (ENABLE_CCB_SERVER), sharing this collector's
-	// command socket exactly like the C++ collector: NAT'd daemons register here
-	// and public clients reach them by connection reversal brokered through us.
+	// Embedded CCB server (ENABLE_CCB_SERVER, on by default as in the C++
+	// collector), sharing this collector's command socket: NAT'd daemons register
+	// here and public clients reach them by connection reversal brokered through us.
 	if err := maybeStartEmbeddedCCB(ctx, d, cfg, sec, srv, collectorAddr(d, ln)); err != nil {
 		return err
 	}
@@ -208,6 +213,43 @@ func run() error {
 		"listen", ln.Addr().String(), "under_master", d.UnderMaster())
 
 	return d.Serve(ctx, ln, az.Serve(srv, d.Slog()))
+}
+
+// installSelf copies the running executable to dest with mode 0755, replacing
+// any file there atomically (a temporary file in dest's directory, then a
+// rename). The release image has no shell or cp, so this is how an init
+// container copies htc-collector into a volume another container runs it from.
+func installSelf(dest string) error {
+	src, err := os.Executable()
+	if err != nil {
+		return fmt.Errorf("locating this executable: %w", err)
+	}
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = in.Close() }()
+	tmp, err := os.CreateTemp(filepath.Dir(dest), ".htc-collector-*")
+	if err != nil {
+		return err
+	}
+	defer func() { _ = os.Remove(tmp.Name()) }()
+	if _, err := io.Copy(tmp, in); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("copying %s to %s: %w", src, dest, err)
+	}
+	if err := tmp.Chmod(0o755); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp.Name(), dest); err != nil {
+		return err
+	}
+	fmt.Println("installed htc-collector", version, "at", dest)
+	return nil
 }
 
 // authzOptions configures the collector's ALLOW_/DENY_ policy: DaemonCore's
@@ -313,15 +355,21 @@ var ccbStreamingVersion = fmt.Sprintf(
 	ccb.StreamingMinVersion,
 )
 
+// ccbServerEnabled reports ENABLE_CCB_SERVER, which defaults to true as in the
+// C++ collector (collector.cpp: param_boolean("ENABLE_CCB_SERVER", true)).
+func ccbServerEnabled(cfg *config.Config) bool {
+	return configBool(cfg, "ENABLE_CCB_SERVER", true)
+}
+
 // maybeStartEmbeddedCCB starts an embedded CCB server on the collector's own
-// command socket when ENABLE_CCB_SERVER is set, mirroring the C++ collector. It
+// command socket unless ENABLE_CCB_SERVER is false, mirroring the C++ collector. It
 // registers the CCB handlers onto srv (so CCB commands arrive on the shared port)
 // and starts CCB background maintenance under ctx. pubAddr is the collector's
 // reachable address, used to build the "<addr>#<id>" CCB contact strings. The
 // CCB commands are authorized by srv's Authorizer, like the collector's own.
 // sec is srv's base security policy; call this before srv serves.
 func maybeStartEmbeddedCCB(ctx context.Context, d *daemon.Daemon, cfg *config.Config, sec *security.SecurityConfig, srv *cedarserver.Server, pubAddr string) error {
-	if !configBool(cfg, "ENABLE_CCB_SERVER", false) {
+	if !ccbServerEnabled(cfg) {
 		return nil
 	}
 	// Without a version of its own, cedar advertises one older than the

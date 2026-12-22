@@ -1,15 +1,15 @@
 module github.com/bbockelm/golang-collector
 
-go 1.26.0
+go 1.26.3
 
 require (
 	github.com/PelicanPlatform/classad v0.55.0
 	github.com/PelicanPlatform/classad/collections v0.55.0
 	github.com/PelicanPlatform/classad/db v0.55.0
 	github.com/PelicanPlatform/classad/dbrpc v0.55.0
-	github.com/bbockelm/golang-ccb v0.8.5
+	github.com/bbockelm/golang-ccb v0.9.1
 	github.com/htcondor/cedar v0.7.28
-	github.com/htcondor/golang-htcondor v0.37.0
+	github.com/htcondor/golang-htcondor v0.38.0
 	github.com/prometheus/client_golang v1.25.0
 	go.opentelemetry.io/otel v1.48.0
 	go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp v1.48.0
@@ -27,6 +27,7 @@ require (
 	github.com/cespare/xxhash/v2 v2.3.0 // indirect
 	github.com/coder/websocket v1.8.16 // indirect
 	github.com/dgraph-io/ristretto/v2 v2.4.2 // indirect
+	github.com/dunglas/httpsfv v1.1.1 // indirect
 	github.com/dustin/go-humanize v1.0.1 // indirect
 	github.com/glebarez/go-sqlite v1.23.0 // indirect
 	github.com/go-logr/logr v1.4.4 // indirect
@@ -54,6 +55,9 @@ require (
 	github.com/prometheus/client_model v0.6.3 // indirect
 	github.com/prometheus/common v0.72.0 // indirect
 	github.com/prometheus/procfs v0.22.0 // indirect
+	github.com/quic-go/qpack v0.6.0 // indirect
+	github.com/quic-go/quic-go v0.66.0 // indirect
+	github.com/quic-go/webtransport-go v0.14.0 // indirect
 	github.com/remyoudompheng/bigfft v0.0.0-20230129092748-24d4a6f8daec // indirect
 	github.com/sethvargo/go-retry v0.4.0 // indirect
 	github.com/tidwall/btree v1.8.1 // indirect
