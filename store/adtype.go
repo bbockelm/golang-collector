@@ -57,13 +57,15 @@ var adTypeName = map[AdType]string{
 }
 
 // targetToAd maps a QUERY target-type string (ATTR_TARGET_TYPE / a
-// QUERY_MULTIPLE sub-target) to the public table it selects. "Machine" resolves
+// QUERY_MULTIPLE sub-target) to the public table it selects. "Machine", "Slot"
+// and "StartD" (startd daemon ads, stored with the slot ads) resolve
 // to the public StartdAd table (the private table is reached only via the
 // dedicated QUERY_STARTD_PVT_ADS command); "StartdPvt" is accepted for a caller
 // that explicitly targets the private table in a multi-query.
 var targetToAd = map[string]AdType{
 	"Machine":      StartdAd,
 	"Slot":         StartdAd,
+	"StartD":       StartdAd, // startd daemon ads, selected by MyType (server.startdTableConstraint)
 	"StartdPvt":    StartdPvtAd,
 	"Scheduler":    ScheddAd,
 	"DaemonMaster": MasterAd,

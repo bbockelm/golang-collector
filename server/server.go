@@ -5,6 +5,7 @@ import (
 	"errors"
 	"iter"
 	"log/slog"
+	"strings"
 	"time"
 
 	"github.com/PelicanPlatform/classad/classad"
@@ -251,6 +252,11 @@ func queryHandler(st store.Backend, t store.AdType, cmd int) cedarserver.Handler
 			return err
 		}
 		constraint, projection, limit := parseQuery(queryAd)
+		if t == store.StartdAd {
+			target, _ := queryAd.EvaluateAttrString(attrTargetType)
+			_, location := queryAd.Lookup(attrLocationQuery)
+			constraint = startdTableConstraint(target, location, constraint)
+		}
 
 		// Redact private (secret) attributes from every public table's response.
 		// The StartdPvt table is the authorized private channel (served only via
@@ -303,6 +309,9 @@ func multiQueryHandler(st store.Backend, cmd int) cedarserver.HandlerFunc {
 				continue // unknown target type: skip it, like the C++ collector
 			}
 			constraint, projection, limit := parseSubQuery(queryAd, target)
+			if adType == store.StartdAd {
+				constraint = startdTableConstraint(target, false, constraint)
+			}
 			// Multi-queries only name public target types (the negotiator gets startd
 			// claim caps through the dedicated QUERY_STARTD_PVT_ADS command), so every
 			// response here is redacted.
@@ -320,6 +329,31 @@ func multiQueryHandler(st store.Backend, cmd int) cedarserver.HandlerFunc {
 		}
 		return resp.FlushFrame(ctx, true)
 	}
+}
+
+// startdDaemonTarget is the MyType and target type of a startd's daemon ad
+// (sent under ENABLE_STARTD_DAEMON_AD), which condor_status -startd asks for.
+const startdDaemonTarget = "StartD"
+
+// startdTableConstraint narrows a query of the startd table to the ads the
+// C++ collector would answer it from. There, startd daemon ads are a table of
+// their own: a "StartD" target reads only that table, a location query reads
+// both, and any other startd query only the slot table. Here both kinds share
+// the startd table, so the split is made by MyType.
+func startdTableConstraint(target string, location bool, constraint string) string {
+	var mine string
+	switch {
+	case strings.EqualFold(target, startdDaemonTarget):
+		mine = `MyType == "` + startdDaemonTarget + `"`
+	case location:
+		return constraint
+	default:
+		mine = `MyType =!= "` + startdDaemonTarget + `"`
+	}
+	if strings.TrimSpace(constraint) == "" {
+		return mine
+	}
+	return mine + " && (" + constraint + ")"
 }
 
 // relayMatches writes every ad in table t matching constraint to resp -- PutInt32(1)

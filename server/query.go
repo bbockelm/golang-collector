@@ -15,6 +15,7 @@ const (
 	attrProjectionAttributes = "ProjectionAttributes"
 	attrLimitResults         = "LimitResults"
 	attrTargetType           = "TargetType"
+	attrLocationQuery        = "LocationQuery"
 )
 
 // parseQuery extracts the constraint, projection and result limit from a query
