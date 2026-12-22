@@ -201,7 +201,9 @@ type over TCP (no `CONDOR_VIEW_CLASSAD_TYPES` needed on the Go side). Note the C
 | `ENABLE_CCB_SERVER` | Run an embedded CCB server on the collector's command socket. Default `True`, as in the C++ collector; set `False` to turn it off. The collector then advertises the minimum HTCondor version for CCB streaming (private-to-private) requests, cedar's `ccb.StreamingMinVersion`, in its security handshake. |
 | `NEGOTIATOR_EMBEDDED` | Run the negotiator inside `htc-collector` (reads the store directly). |
 | `COLLECTOR_METRICS_ADDRESS` / `-metrics` | Serve Prometheus metrics at `/metrics`. |
-| `COLLECTOR_UPDATE_INTERVAL` | Ad expiry sweep interval. |
+| `COLLECTOR_UPDATE_INTERVAL` | Ad expiry sweep interval, and how often the collector refreshes its own Collector ad. Default `900`. |
+| `COLLECTOR_NAME` | `Name` of the collector's own Collector ad, with `@$(FULL_HOSTNAME)` appended when it has no `@`, as in the C++ collector. |
+| `COLLECTOR_ATTRS` | Configuration attributes to add to the collector's own Collector ad. |
 | `COLLECTOR_DICT_RETRAIN_INTERVAL`, `COLLECTOR_DICT_SAMPLE_SIZE` | Compression-dictionary retraining cadence and sample size. |
 | `COLLECTOR_SLOW_OP_MS` | Log a WARN when a single ad update or batch flush blocks at least this long. Default `2000`; `0` disables. |
 | `COLLECTOR_DEBUG_PPROF` | Serve Go `pprof` endpoints under `/debug/pprof/` on the metrics listener. Default off (debugging only). |

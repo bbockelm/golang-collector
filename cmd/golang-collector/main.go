@@ -205,8 +205,9 @@ func run() error {
 	}
 
 	// Background maintenance -- dictionary retraining (COLLECTOR_DICT_RETRAIN_INTERVAL,
-	// COLLECTOR_DICT_SAMPLE_SIZE) and ad expiry (COLLECTOR_UPDATE_INTERVAL) -- on the
-	// intervals passed to collector.New above.
+	// COLLECTOR_DICT_SAMPLE_SIZE), ad expiry and the collector's own Collector ad (both
+	// COLLECTOR_UPDATE_INTERVAL) -- on the intervals passed to collector.New above.
+	// Stopping it withdraws the collector's own ad.
 	defer c.StartBackground(ctx)()
 
 	log.Info(logging.DestinationGeneral, "golang-collector starting",
@@ -268,7 +269,13 @@ func authzOptions() daemon.AuthzOptions {
 // DC_RECONFIG under ADMINISTRATOR's. sec is the policy of a command registered
 // at no level. Call it after d.Listener.
 func newDaemonCollector(d *daemon.Daemon, sec *security.SecurityConfig, backend store.Backend, az *daemon.Authz, logger *slog.Logger) (*collector.Collector, error) {
-	c, err := newCollector(d.Config(), sec, backend, az, logger)
+	cc := collectorConfig(d.Config(), sec, backend, az, logger)
+	// The collector's own Collector ad, carrying the attributes every DaemonCore
+	// ad does (version, platform, address, start time, MonitorSelf*,
+	// COLLECTOR_ATTRS).
+	cc.SelfAd = selfAdConfig(d.Config())
+	cc.SelfAd.Fill = d.PublishAd
+	c, err := collector.New(cc)
 	if err != nil {
 		return nil, err
 	}
@@ -283,7 +290,13 @@ func newDaemonCollector(d *daemon.Daemon, sec *security.SecurityConfig, backend 
 // security policy sec and with the ALLOW_/DENY_ authorization policy (az)
 // enforced on every command its server dispatches.
 func newCollector(cfg *config.Config, sec *security.SecurityConfig, backend store.Backend, az *daemon.Authz, logger *slog.Logger) (*collector.Collector, error) {
-	return collector.New(collector.Config{
+	return collector.New(collectorConfig(cfg, sec, backend, az, logger))
+}
+
+// collectorConfig is the collector core's configuration from the HTCondor
+// configuration (see newCollector).
+func collectorConfig(cfg *config.Config, sec *security.SecurityConfig, backend store.Backend, az *daemon.Authz, logger *slog.Logger) collector.Config {
+	return collector.Config{
 		Security:            sec,
 		Backend:             backend, // nil selects the default in-memory store
 		ViewHosts:           viewHosts(cfg),
@@ -292,7 +305,24 @@ func newCollector(cfg *config.Config, sec *security.SecurityConfig, backend stor
 		ExpireInterval:      configSeconds(cfg, "COLLECTOR_UPDATE_INTERVAL", 900*time.Second),
 		Authorizer:          az.Authorize,
 		Logger:              logger,
-	})
+	}
+}
+
+// selfAdConfig configures the collector's own Collector ad as the C++
+// collector's init_classad does: Name from COLLECTOR_NAME, the local name or
+// the full hostname (collector.SelfAdName), CondorAdmin from CONDOR_ADMIN, and
+// a refresh every COLLECTOR_UPDATE_INTERVAL (default 900s).
+func selfAdConfig(cfg *config.Config) *collector.SelfAdConfig {
+	fqdn := configString(cfg, "FULL_HOSTNAME")
+	if fqdn == "" {
+		fqdn, _ = os.Hostname()
+	}
+	return &collector.SelfAdConfig{
+		Name:        collector.SelfAdName(configString(cfg, "COLLECTOR_NAME"), cfg.Options().LocalName, fqdn),
+		Interval:    configSeconds(cfg, "COLLECTOR_UPDATE_INTERVAL", 900*time.Second),
+		Machine:     fqdn,
+		CondorAdmin: configString(cfg, "CONDOR_ADMIN"),
+	}
 }
 
 // viewHosts returns the CONDOR_VIEW_HOST collector addresses to forward to,
