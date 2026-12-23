@@ -198,9 +198,18 @@ SHADOW_DEBUG = D_FULLDEBUG
 	if n := len(strings.Fields(startdAddr)); n != 1 {
 		t.Errorf("condor_status lists %d slot ads, want 1:\n%s", n, startdAddr)
 	}
-	// condor_status -startd lists the startd's daemon ad.
-	if out := runCondor(t, cfgFile, 30*time.Second, "condor_status", "-startd", "-af", "MyType"); strings.TrimSpace(out) != "StartD" {
-		t.Errorf("condor_status -startd -af MyType = %q, want StartD", out)
+	// condor_status -startd lists the startd's daemon ad. The startd sends it
+	// in its own update, which can arrive after the slot ad.
+	var daemonAd string
+	for deadline := time.Now().Add(30 * time.Second); ; {
+		daemonAd = strings.TrimSpace(runCondor(t, cfgFile, 30*time.Second, "condor_status", "-startd", "-af", "MyType"))
+		if daemonAd == "StartD" || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(time.Second)
+	}
+	if daemonAd != "StartD" {
+		t.Errorf("condor_status -startd -af MyType = %q after 30s, want StartD", daemonAd)
 	}
 	if _, port, ok := strings.Cut(strings.SplitN(collAddr, "?", 2)[0], ":"); !ok || !strings.Contains(startdAddr, "CCBID=127.0.0.1:"+port) {
 		t.Errorf("startd's CCB contact does not name the collector %s: %s", collAddr, startdAddr)
