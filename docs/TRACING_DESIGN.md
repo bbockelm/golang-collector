@@ -23,8 +23,7 @@ Non-goals:
   already cover their rate and latency (`store/metrics.go`).
 - Recording what an ad or a query says. Spans leave the host. See
   [Attributes](#attributes).
-- The embedded negotiator's matchmaking cycle. It deserves its own spans, but it is
-  a separate design.
+- The negotiator's cycle is covered in [The negotiator](#the-negotiator), not here.
 
 ## What already exists
 
@@ -332,6 +331,7 @@ authenticated identity or an address (`assertPrivate`). `tracing/cedarhook` read
 | `COLLECTOR_OTEL_TRUSTED_PEERS` | empty | landed | identities whose trace context is honoured, compared with `authz.SameUser`, no wildcards; empty honours none (logged as a warning) |
 | `COLLECTOR_OTEL_MAX_UPDATE_SPANS` | `100` | landed | per-second cap on remote-parented update and invalidate spans; 0 none, negative no cap |
 | `COLLECTOR_OTEL_UNTRACED_COMMANDS` | empty | landed | collector command names whose trace context is ignored |
+| `NEGOTIATOR_OTEL_*` | | landed | the negotiator's; see [Configuration](#negotiator-configuration) under [The negotiator](#the-negotiator) |
 
 These follow `HTCONDORDB_OTEL_*` and `HTTP_API_OTEL_*`. The default ratio is 0,
 unlike the API server's 0.1, because the collector is not a front door for people:
@@ -481,8 +481,140 @@ With cedar v0.7.19:
   with `ConnectAndAuthenticateWithConfig` and accept a `ClientConfig.TraceCommand`;
   until then the forward span records the command, the queue wait and the outcome.
 - Tracing the embedded CCB's and negotiator's commands on the shared socket. CCB
-  needs golang-ccb to call `Conn.FinishTrace` after a registration is answered; the
-  negotiator's cycle is a separate design.
+  needs golang-ccb to call `Conn.FinishTrace` after a registration is answered. The
+  negotiator's cycle is traced (see [The negotiator](#the-negotiator)); its userprio
+  and RESCHEDULE commands are not.
+
+## The negotiator
+
+The negotiator traces its cycles, embedded in the collector or standalone
+(`golang-negotiator`). The span helpers are in `negotiator/cycle/trace.go` and
+`negotiator/source/trace.go`; the attribute keys are in `tracing/negotiator.go`.
+
+### Span tree
+
+One root span per traced cycle:
+
+```
+negotiator.cycle
+├─ negotiator.snapshot
+│  └─ negotiator.snapshot.query              one per table: Startd, Submitter, StartdPvt
+├─ negotiator.accountant.update_priorities
+├─ negotiator.accountant.check_matches
+├─ negotiator.significant_attrs
+├─ negotiator.group_quota                    group quotas only
+├─ negotiator.groups                         group quotas only; the rounds are its children
+├─ negotiator.round                          one per pie or floor round
+│  └─ negotiator.spin
+│     ├─ negotiator.prefetch
+│     └─ negotiator.negotiate                one per submitter round (client kind)
+└─ negotiator.publish_accounting
+```
+
+A `negotiator.negotiate` span runs from the round's NEGOTIATE (dial or warm-socket
+reuse, and the header) to its `END_NEGOTIATE` or close. In fast mode its start
+overlaps the spin's `negotiator.prefetch` and its end is written by the
+submitter's I/O worker.
+
+A snapshot query is internal when the negotiator is embedded (a store read) and
+client when standalone (a CEDAR query to the collector).
+
+### Attributes
+
+| Key | On | Meaning |
+| --- | --- | --- |
+| `condor.negotiator.mode` | cycle | `compat` or `fast` |
+| `condor.negotiator.slots` | cycle, snapshot, check_matches | slot ads read |
+| `condor.negotiator.slots_trimmed` | cycle | slots dropped before matchmaking |
+| `condor.negotiator.slots_available` | cycle, spin | candidate slots; on a spin, those not yet matched |
+| `condor.negotiator.claim_ids` | snapshot | slots with a claim id |
+| `condor.negotiator.submitters` | cycle, snapshot, group_quota, round, spin | submitter ads (cycle, snapshot) or submitters in the round or spin |
+| `condor.negotiator.submitters_active`, `schedds` | cycle | distinct submitters and schedds negotiated |
+| `condor.negotiator.submitters_negotiated`, `submitters_skipped` | spin | submitters whose request loop ran, and those skipped |
+| `condor.negotiator.submitters_failed` | cycle, spin | failed submitter negotiations |
+| `condor.negotiator.submitters_out_of_time`, `schedds_out_of_time` | cycle | cut off by the cycle deadline |
+| `condor.negotiator.idle_jobs` | cycle | idle jobs the submitter ads reported |
+| `condor.negotiator.requests_fetched` | cycle, spin, prefetch, negotiate | resource requests read from schedds |
+| `condor.negotiator.requests_considered` | cycle, round, spin, negotiate | request offers matched |
+| `condor.negotiator.matches`, `rejections` | cycle, round, spin, negotiate | matches made, requests rejected |
+| `condor.negotiator.pies`, `spins` | cycle (both), round (`spins`) | pies divided, pie spins run |
+| `condor.negotiator.spin` | spin | the spin's number in its round |
+| `condor.negotiator.pie`, `pie_left` | spin | weighted slots to hand out at the start, and left at the end |
+| `condor.negotiator.floor` | round | a floor round |
+| `condor.negotiator.groups` | cycle, group_quota, groups | accounting groups (1 on a flat pool) |
+| `condor.negotiator.group_index` | round | the round's group, by breadth-first position in the group tree (0 is the root); group quotas only |
+| `condor.negotiator.quota` | group_quota, round | total quota divided, or the round's quota, in weighted slots; unset on a flat pool |
+| `condor.negotiator.group_rounds`, `alloc_ms` | groups | group negotiations run, and the allocation's own time outside them |
+| `condor.negotiator.significant_attrs` | significant_attrs | attributes sent to schedds |
+| `condor.negotiator.submitter_index` | negotiate | the submitter's position in the order the cycle first saw submitters |
+| `condor.negotiator.result` | negotiate | `done`, `resume`, `error`, `begin_failed`, `skip_no_idle`, `skip_submitter_time`, `skip_cycle_time`, `skip_under_weight`, `skip_ceiling`, `group_quota_met`, `cycle_deadline` |
+| `condor.negotiator.limit` | negotiate | the submitter's limit, in weighted slots |
+| `condor.negotiator.fetches` | negotiate | request batches read |
+| `condor.negotiator.begin_ms`, `fetch_ms`, `match_ms` | negotiate (all), spin and cycle (`fetch_ms`, `match_ms`) | time opening the round, reading requests, in the matchmaker |
+| `condor.negotiator.bytes_sent`, `bytes_received` | negotiate, StartdPvt query (standalone) | wire bytes on the socket, frame headers included; a fresh socket's handshake counts |
+| `condor.negotiator.sort_ms`, `prefetch_ms`, `matchmaking_ms`, `cpu_ms` | cycle | the cycle's phase 3, prefetch and phase 4 times, and its process CPU time |
+| `condor.negotiator.sessions`, `sessions_failed` | prefetch | rounds opened, and those that failed to open or fetch |
+| `condor.negotiator.ads` | publish_accounting | accounting ads published |
+| `condor.negotiator.spans_dropped` | cycle | spans not started past `NEGOTIATOR_OTEL_MAX_CYCLE_SPANS` |
+| `condor.ad_type`, `condor.query.constraint_present`, `condor.query.ads` | snapshot.query | the table, whether it was constrained, ads returned |
+| `error.type` | any | as for the collector |
+
+No span carries a submitter, owner, schedd or group name, an address, a claim id,
+a constraint or an ad value. `negotiator/cycle/trace_test.go` and
+`negotiator/source/trace_test.go` fail if a submitter name, a group name, a schedd
+name or address, a slot name or a claim id appears in any span.
+
+### Volume
+
+Phase spans (snapshot, accountant, significant attributes, group quota, groups,
+publish) are always recorded in a traced cycle. Round, spin, prefetch and
+negotiate spans count against `NEGOTIATOR_OTEL_MAX_CYCLE_SPANS` per cycle; past it
+they are not started, `condor.negotiator.spans_dropped` counts them, and their
+counts still go into their parents' and the cycle's totals.
+
+With tracing off, or a cycle that is not sampled, every trace site is a nil check
+(`TestTraceSitesUntracedAllocateNothing`), and the snapshot query sites one atomic
+load. `BenchmarkCycle` (`negotiator/cycle/cycle_bench_test.go`, 2000 slots, 40
+submitters, in-memory schedds) allocates the same per cycle with and without these
+sites.
+
+### Propagation
+
+With tracing on, the NEGOTIATE handshake carries the `negotiator.negotiate`
+span's context (`cedarhook.OutgoingTraceContext` as the session's
+`SecurityConfig.TraceContext`), in both modes. Standalone, the collector queries'
+handshakes carry the `negotiator.snapshot.query` span's. A round on a kept-alive
+socket sends a bare command and carries no context.
+
+A C++ schedd and collector ignore the attribute (cedar's `protocol/RPC_TRACING.md`).
+`TestGoNegotiatorTracingUnderCondorMaster` (`integration/`) runs the standalone
+negotiator with tracing on against a C++ collector, schedd and startd: the job
+runs, the schedd's and the collector's `D_SECURITY:2` logs show the `TraceParent`
+they received, and its trace id is the one the negotiator exported.
+
+### Negotiator configuration
+
+| Knob | Default | Meaning |
+| --- | --- | --- |
+| `NEGOTIATOR_OTEL_ENDPOINT` | empty (off) | standalone: OTLP/HTTP base URL; `/v1/traces` is appended |
+| `NEGOTIATOR_OTEL_SAMPLE_RATIO` | `1` | fraction of cycles traced, 0 to 1; both modes |
+| `NEGOTIATOR_OTEL_TOKEN_FILE` | empty | standalone: bearer token for the endpoint, read as `COLLECTOR_OTEL_TOKEN_FILE` is |
+| `NEGOTIATOR_OTEL_MAX_CYCLE_SPANS` | `1000` | round, spin, prefetch and negotiate spans per cycle; 0 or less records only the phase spans; both modes |
+
+Embedded (`NEGOTIATOR_EMBEDDED`): the negotiator uses the collector's exporter.
+`COLLECTOR_OTEL_ENDPOINT`, `_TOKEN_FILE` and `_SAMPLE_RATIO` apply;
+`NEGOTIATOR_OTEL_ENDPOINT` and `_TOKEN_FILE` are not read. Cycle roots are sampled at
+`NEGOTIATOR_OTEL_SAMPLE_RATIO` (`export.Config.RootSampleRatios`), the collector's
+own roots at `COLLECTOR_OTEL_SAMPLE_RATIO`. Spans are exported as `service.name`
+`htc-collector`.
+
+Standalone: `NEGOTIATOR_OTEL_ENDPOINT` turns tracing on, and spans are exported as
+`service.name` `htc-negotiator`. The knobs are read with
+`export.FromKnobs`/`export.Launch`, which the collector uses too. A bad value is
+logged and the negotiator runs untraced.
+
+HTCondor's own configuration has no OpenTelemetry knobs; these follow the
+`<SUBSYS>_OTEL_*` names of the collector, htcondordb and the HTTP API server.
 
 ## Open questions
 
@@ -491,5 +623,3 @@ With cedar v0.7.19:
   [Volume](#volume) is what keeps its feed cheap.
 - Whether `ReadTokenFile` and the endpoint resolution should move to golang-htcondor
   for all three daemons. Today it is copied from htcondordb.
-- Negotiator-cycle tracing, which would make the `QUERY_MULTIPLE_ADS` spans above
-  children of a cycle span when the negotiator is embedded.

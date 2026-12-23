@@ -31,9 +31,72 @@ func TestGoNegotiatorUnderCondorMaster(t *testing.T) {
 	}
 
 	tmp := t.TempDir()
+	extra := goNegotiatorPoolConfig(t, tmp)
 
+	h := htcondor.SetupCondorHarnessWithConfig(t, extra)
+	defer h.Shutdown()
+	logDir := h.GetLogDir()
+	defer saveLogs(t, logDir)
+
+	// The C++ startd must be up and advertised before a match can happen.
+	if err := h.WaitForStartd(90 * time.Second); err != nil {
+		dumpLog(t, filepath.Join(logDir, "NegotiatorLog"))
+		dumpLog(t, filepath.Join(logDir, "StartLog"))
+		t.Fatalf("startd did not become available: %v", err)
+	}
+
+	// The Go negotiator must have started and begun cycling (its log is the
+	// cheapest liveness probe before spending the submit budget).
+	waitForLog(t, filepath.Join(logDir, "NegotiatorLog"), "golang-negotiator starting", 60*time.Second)
+
+	runSleepJob(t, h, tmp)
+	t.Log("job completed: the Go negotiator matched a C++ schedd's job to a C++ startd end-to-end")
+
+	// condor_ping (DC_SEC_QUERY) answers each level as the C++ collector does
+	// under the same policy.
+	negAddr, err := os.ReadFile(filepath.Join(logDir, ".negotiator_address"))
+	if err != nil {
+		t.Fatalf("reading the negotiator address file: %v", err)
+	}
+	checkPingLevels(t, h.GetConfigFile(), strings.TrimSpace(strings.SplitN(string(negAddr), "\n", 2)[0]), h.GetCollectorAddr())
+
+	// Bonus wire-compat probe (best-effort): the real condor_userprio tool
+	// locates the negotiator through the collector's NegotiatorAd and speaks
+	// GET_PRIORITY at it. Failures are logged, not fatal — daemon location
+	// through shared-port sinfuls is timing-sensitive and not this test's
+	// gate (the job completing is).
+	if path, err := exec.LookPath("condor_userprio"); err == nil {
+		cmd := exec.Command(path, "-all")
+		cmd.Env = append(os.Environ(), "CONDOR_CONFIG="+h.GetConfigFile())
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Logf("condor_userprio -all failed (non-fatal): %v\n%s", err, out)
+		} else {
+			t.Logf("condor_userprio -all via the Go negotiator:\n%s", out)
+		}
+	}
+}
+
+// waitForLog polls path until it contains needle or the timeout elapses.
+func waitForLog(t *testing.T, path, needle string, timeout time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if data, err := os.ReadFile(path); err == nil && strings.Contains(string(data), needle) {
+			return
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
+	dumpLog(t, path)
+	t.Fatalf("%s never contained %q", path, needle)
+}
+
+// goNegotiatorPoolConfig builds golang-negotiator into dir and returns the pool
+// configuration that runs it as the NEGOTIATOR under condor_master, next to the
+// stock C++ collector, schedd and startd, with authentication required.
+func goNegotiatorPoolConfig(t *testing.T, dir string) string {
+	t.Helper()
 	// Build the Go negotiator binary the master will launch as the NEGOTIATOR.
-	negBin := filepath.Join(tmp, "golang-negotiator")
+	negBin := filepath.Join(dir, "golang-negotiator")
 	build := exec.Command("go", "build", "-buildvcs=false", "-o", negBin, "../cmd/golang-negotiator")
 	if out, err := build.CombinedOutput(); err != nil {
 		t.Fatalf("building golang-negotiator: %v\n%s", err, out)
@@ -74,22 +137,15 @@ KILL = FALSE
 RUNBENCHMARKS = FALSE
 `, negBin)
 
-	h := htcondor.SetupCondorHarnessWithConfig(t, extra)
-	defer h.Shutdown()
+	return extra
+}
+
+// runSleepJob submits a one-second vanilla job and fails the test unless it
+// completes: the proof that a negotiator matched it and the schedd claimed the
+// slot.
+func runSleepJob(t *testing.T, h *htcondor.CondorTestHarness, tmp string) {
+	t.Helper()
 	logDir := h.GetLogDir()
-	defer saveLogs(t, logDir)
-
-	// The C++ startd must be up and advertised before a match can happen.
-	if err := h.WaitForStartd(90 * time.Second); err != nil {
-		dumpLog(t, filepath.Join(logDir, "NegotiatorLog"))
-		dumpLog(t, filepath.Join(logDir, "StartLog"))
-		t.Fatalf("startd did not become available: %v", err)
-	}
-
-	// The Go negotiator must have started and begun cycling (its log is the
-	// cheapest liveness probe before spending the submit budget).
-	waitForLog(t, filepath.Join(logDir, "NegotiatorLog"), "golang-negotiator starting", 60*time.Second)
-
 	// Submit a trivial vanilla job and wait for it to complete. Force a real
 	// file transfer so a slot is actually claimed and a starter runs; a shell
 	// script (not a copied system binary) keeps macOS SIP happy.
@@ -128,42 +184,4 @@ queue 1
 		}
 		t.Fatalf("job did not terminate normally; job log:\n%s", data)
 	}
-	t.Log("job completed: the Go negotiator matched a C++ schedd's job to a C++ startd end-to-end")
-
-	// condor_ping (DC_SEC_QUERY) answers each level as the C++ collector does
-	// under the same policy.
-	negAddr, err := os.ReadFile(filepath.Join(logDir, ".negotiator_address"))
-	if err != nil {
-		t.Fatalf("reading the negotiator address file: %v", err)
-	}
-	checkPingLevels(t, h.GetConfigFile(), strings.TrimSpace(strings.SplitN(string(negAddr), "\n", 2)[0]), h.GetCollectorAddr())
-
-	// Bonus wire-compat probe (best-effort): the real condor_userprio tool
-	// locates the negotiator through the collector's NegotiatorAd and speaks
-	// GET_PRIORITY at it. Failures are logged, not fatal — daemon location
-	// through shared-port sinfuls is timing-sensitive and not this test's
-	// gate (the job completing is).
-	if path, err := exec.LookPath("condor_userprio"); err == nil {
-		cmd := exec.Command(path, "-all")
-		cmd.Env = append(os.Environ(), "CONDOR_CONFIG="+h.GetConfigFile())
-		if out, err := cmd.CombinedOutput(); err != nil {
-			t.Logf("condor_userprio -all failed (non-fatal): %v\n%s", err, out)
-		} else {
-			t.Logf("condor_userprio -all via the Go negotiator:\n%s", out)
-		}
-	}
-}
-
-// waitForLog polls path until it contains needle or the timeout elapses.
-func waitForLog(t *testing.T, path, needle string, timeout time.Duration) {
-	t.Helper()
-	deadline := time.Now().Add(timeout)
-	for time.Now().Before(deadline) {
-		if data, err := os.ReadFile(path); err == nil && strings.Contains(string(data), needle) {
-			return
-		}
-		time.Sleep(250 * time.Millisecond)
-	}
-	dumpLog(t, path)
-	t.Fatalf("%s never contained %q", path, needle)
 }
