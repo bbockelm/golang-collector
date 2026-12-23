@@ -3,7 +3,6 @@ package integration
 import (
 	"context"
 	"fmt"
-	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -411,41 +410,25 @@ func runReplaySide(t *testing.T, kind, goBin string, pool *negtest.ReplayPool, k
 		acctKnobs = "ACCOUNTANT_DATABASE_FILE = " + filepath.Join(dir, "GoAccountant.log") + "\nACCOUNTANT_IMPORT_LOG = " + seed + "\n"
 	}
 
-	// 1. The collector, on a port free for both TCP and UDP (DaemonCore binds
-	// both). The probe can race another process, so retry on a failed start.
+	// 1. The collector. With no -p it binds an ephemeral port (TCP and UDP on
+	// the same number) and writes it to COLLECTOR_ADDRESS_FILE. COLLECTOR_HOST
+	// has port 0, so the C++ tools and both negotiators read that file.
 	collector, err := exec.LookPath("condor_collector")
 	if err != nil {
 		return nil, err
 	}
 	s.cfg = filepath.Join(dir, "condor_config")
-	var collectorAddr string
-	var stopCollector func()
-	for attempt := 1; ; attempt++ {
-		port, err := freeTCPUDPPort()
-		if err != nil {
-			return nil, err
-		}
-		collectorAddr = fmt.Sprintf("127.0.0.1:%d", port)
-		if err := os.WriteFile(s.cfg, []byte(replayConfig(collectorAddr, releaseDir(t), dir, knobs, acctKnobs)), 0o644); err != nil {
-			return nil, err
-		}
-		stop, exited, err := s.startDaemon(collector, "collector", "-f", "-p", fmt.Sprintf("%d", port))
-		if err != nil {
-			return nil, err
-		}
-		lctx, lcancel := context.WithTimeout(ctx, 30*time.Second)
-		err = waitListening(lctx, collectorAddr, exited)
-		lcancel()
-		if err == nil {
-			stopCollector = stop
-			break
-		}
-		stop()
-		if attempt == 3 {
-			return nil, fmt.Errorf("[%s] collector never listened: %w (logs in %s)", kind, err, dir)
-		}
+	if err := os.WriteFile(s.cfg, []byte(replayConfig(releaseDir(t), dir, knobs, acctKnobs)), 0o644); err != nil {
+		return nil, err
+	}
+	stopCollector, exited, err := s.startDaemon(collector, "collector", "-f")
+	if err != nil {
+		return nil, err
 	}
 	defer stopCollector()
+	if _, err := waitAddressFile(filepath.Join(dir, ".collector_address"), 30*time.Second, exited); err != nil {
+		return nil, fmt.Errorf("[%s] collector did not start: %w (logs in %s)", kind, err, dir)
+	}
 
 	// 2. The ads.
 	slotsFile := filepath.Join(dir, "slots.ads")
@@ -504,24 +487,24 @@ func runReplaySide(t *testing.T, kind, goBin string, pool *negtest.ReplayPool, k
 }
 
 // replayConfig is one side's condor_config: everything local to dir, the
-// collector at collectorAddr, the security policy described at the top of
-// this file, then replayBaseKnobs, the scenario's knobs and the side's
-// accountant knobs (later definitions win).
-func replayConfig(collectorAddr, releaseDir, dir, knobs, acctKnobs string) string {
+// collector on an ephemeral port found through its address file, the security
+// policy described at the top of this file, then replayBaseKnobs, the
+// scenario's knobs and the side's accountant knobs (later definitions win).
+func replayConfig(releaseDir, dir, knobs, acctKnobs string) string {
 	return fmt.Sprintf(`
 CONDOR_HOST = 127.0.0.1
-COLLECTOR_HOST = %[1]s
-RELEASE_DIR = %[2]s
-LOCAL_DIR = %[3]s
-LOG = %[3]s
-LOCK = %[3]s
-RUN = %[3]s
-SPOOL = %[3]s
-EXECUTE = %[3]s
-COLLECTOR_LOG = %[3]s/CollectorLog
-COLLECTOR_ADDRESS_FILE = %[3]s/.collector_address
-NEGOTIATOR_LOG = %[3]s/NegotiatorLog
-NEGOTIATOR_ADDRESS_FILE = %[3]s/.negotiator_address
+COLLECTOR_HOST = 127.0.0.1:0
+RELEASE_DIR = %[1]s
+LOCAL_DIR = %[2]s
+LOG = %[2]s
+LOCK = %[2]s
+RUN = %[2]s
+SPOOL = %[2]s
+EXECUTE = %[2]s
+COLLECTOR_LOG = %[2]s/CollectorLog
+COLLECTOR_ADDRESS_FILE = %[2]s/.collector_address
+NEGOTIATOR_LOG = %[2]s/NegotiatorLog
+NEGOTIATOR_ADDRESS_FILE = %[2]s/.negotiator_address
 USE_SHARED_PORT = False
 # Ignore the invoking user's ~/.condor/user_config.
 USER_CONFIG_FILE =
@@ -545,10 +528,10 @@ ALLOW_DAEMON = *
 ALLOW_NEGOTIATOR = *
 ALLOW_ADMINISTRATOR = *
 COLLECTOR_DEBUG = D_FULLDEBUG
+%[3]s
 %[4]s
 %[5]s
-%[6]s
-`, collectorAddr, releaseDir, dir, replayBaseKnobs, knobs, acctKnobs)
+`, releaseDir, dir, replayBaseKnobs, knobs, acctKnobs)
 }
 
 // startDaemon runs bin with args under this side's config, stdio to a file.
@@ -639,44 +622,6 @@ func waitLogLine(ctx context.Context, path, want, failNeedle string) error {
 		case <-time.After(100 * time.Millisecond):
 		}
 	}
-}
-
-// waitListening waits until addr accepts TCP connections, failing early if
-// the daemon exits first.
-func waitListening(ctx context.Context, addr string, exited <-chan struct{}) error {
-	for {
-		c, err := net.DialTimeout("tcp", addr, time.Second)
-		if err == nil {
-			_ = c.Close()
-			return nil
-		}
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-exited:
-			return fmt.Errorf("daemon exited before listening on %s", addr)
-		case <-time.After(100 * time.Millisecond):
-		}
-	}
-}
-
-// freeTCPUDPPort returns a loopback port that is currently free for both TCP
-// and UDP.
-func freeTCPUDPPort() (int, error) {
-	for i := 0; i < 20; i++ {
-		l, err := net.Listen("tcp", "127.0.0.1:0")
-		if err != nil {
-			return 0, err
-		}
-		port := l.Addr().(*net.TCPAddr).Port
-		u, uerr := net.ListenPacket("udp", fmt.Sprintf("127.0.0.1:%d", port))
-		_ = l.Close()
-		if uerr == nil {
-			_ = u.Close()
-			return port, nil
-		}
-	}
-	return 0, fmt.Errorf("no port free for both TCP and UDP")
 }
 
 // requireReplayTools skips unless the C++ daemons and tools the replay needs

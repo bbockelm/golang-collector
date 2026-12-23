@@ -7,7 +7,7 @@
 //
 // A "view host" is just a second condor_collector that receives a copy of every
 // ad the primary collector receives. We run that second collector as a standalone
-// process (not under condor_master) on a fixed loopback port: a view sink only
+// process (not under condor_master) on an ephemeral loopback port: a view sink only
 // receives updates and answers queries, so it needs no master, shared port, or
 // privilege handling -- which keeps these tests focused on the forwarding path.
 package integration
@@ -15,7 +15,6 @@ package integration
 import (
 	"context"
 	"fmt"
-	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -42,7 +41,7 @@ func TestGoCollectorAsViewTarget(t *testing.T) {
 	tmp := t.TempDir()
 	goBin := buildGoCollector(t, tmp)
 
-	// Start the Go collector as a standalone view sink on a fixed loopback port.
+	// Start the Go collector as a standalone view sink on an ephemeral loopback port.
 	viewAddr, viewLog := startViewCollector(t, "go", goBin, tmp)
 
 	// Bring up a normal pool whose (default, C++) collector forwards to the Go view
@@ -326,26 +325,26 @@ func buildGoCollector(t *testing.T, dir string) string {
 }
 
 // startViewCollector starts a standalone collector -- a Go htc-collector (kind
-// "go") or a C++ condor_collector (kind "cpp") -- as a condor-view sink on a fixed
-// loopback port. It is deliberately NOT under condor_master: a view sink only
+// "go") or a C++ condor_collector (kind "cpp") -- as a condor-view sink on an
+// ephemeral loopback port. It is deliberately NOT under condor_master: a view sink only
 // receives forwarded updates and answers queries. Security is permissive (same-host
 // FS or anonymous) so the forwarding collector is accepted without tokens. Returns
 // the sink's address and its log-file path; the sink is torn down at test end.
 func startViewCollector(t *testing.T, kind, goBin, tmp string) (addr, logPath string) {
 	t.Helper()
 
-	port := freePort(t)
-	addr = fmt.Sprintf("127.0.0.1:%d", port)
 	viewDir := filepath.Join(tmp, "view-"+kind)
 	if err := os.MkdirAll(viewDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
 	logPath = filepath.Join(viewDir, "ViewCollectorLog")
+	addrFile := filepath.Join(viewDir, ".view_collector_address")
 
 	cfgPath := filepath.Join(viewDir, "condor_config")
 	cfg := fmt.Sprintf(`
 CONDOR_HOST = 127.0.0.1
-COLLECTOR_HOST = %s
+COLLECTOR_HOST = 127.0.0.1:0
+NETWORK_INTERFACE = 127.0.0.1
 RELEASE_DIR = %s
 LOCAL_DIR = %s
 LOG = %s
@@ -373,8 +372,7 @@ ALLOW_DAEMON = *
 # which defaults to deny; without this a C++ view sink drops forwarded negotiator
 # ads ("NEGOTIATOR authorization policy denies all access").
 ALLOW_NEGOTIATOR = *
-`, addr, releaseDir(t), viewDir, viewDir, viewDir, viewDir, viewDir, viewDir, logPath,
-		filepath.Join(viewDir, ".view_collector_address"))
+`, releaseDir(t), viewDir, viewDir, viewDir, viewDir, viewDir, viewDir, logPath, addrFile)
 	if err := os.WriteFile(cfgPath, []byte(cfg), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -382,16 +380,15 @@ ALLOW_NEGOTIATOR = *
 	var cmd *exec.Cmd
 	switch kind {
 	case "go":
-		cmd = exec.Command(goBin, "-listen", addr)
+		cmd = exec.Command(goBin, "-listen", "127.0.0.1:0")
 	case "cpp":
 		cpp, err := exec.LookPath("condor_collector")
 		if err != nil {
 			t.Skipf("condor_collector not found: %v", err)
 		}
-		// Bind the fixed port explicitly: run standalone (not under condor_master),
-		// DaemonCore would otherwise pick an ephemeral command port and ignore the
-		// port in COLLECTOR_HOST (normally condor_master passes -p to the collector).
-		cmd = exec.Command(cpp, "-f", "-p", fmt.Sprintf("%d", port))
+		// No -p: standalone, DaemonCore binds an ephemeral command port ("-p 0"
+		// would mean no command socket at all).
+		cmd = exec.Command(cpp, "-f")
 	default:
 		t.Fatalf("unknown view collector kind %q", kind)
 	}
@@ -416,31 +413,13 @@ ALLOW_NEGOTIATOR = *
 		_ = logf.Close()
 	})
 
-	// Wait until the sink is accepting connections on its port.
-	deadline := time.Now().Add(30 * time.Second)
-	for time.Now().Before(deadline) {
-		c, err := net.DialTimeout("tcp", addr, time.Second)
-		if err == nil {
-			_ = c.Close()
-			return addr, logPath
-		}
-		time.Sleep(200 * time.Millisecond)
-	}
-	t.Fatalf("%s view collector never listened on %s", kind, addr)
-	return addr, logPath
-}
-
-// freePort returns a currently-free loopback TCP port. There is an inherent race
-// (the port could be taken before the collector binds it), but it is small and
-// standard for test harnesses.
-func freePort(t *testing.T) int {
-	t.Helper()
-	l, err := net.Listen("tcp", "127.0.0.1:0")
+	// The sink writes its address file once it is listening.
+	addr, err = waitAddressFile(addrFile, 30*time.Second, nil)
 	if err != nil {
-		t.Fatal(err)
+		dumpLog(t, logPath)
+		t.Fatalf("%s view collector did not start: %v", kind, err)
 	}
-	defer func() { _ = l.Close() }()
-	return l.Addr().(*net.TCPAddr).Port
+	return addr, logPath
 }
 
 // releaseDir returns the HTCondor RELEASE_DIR (the parent of the sbin holding

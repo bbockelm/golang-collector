@@ -21,7 +21,6 @@ package integration
 import (
 	"crypto/rand"
 	"fmt"
-	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -94,19 +93,18 @@ TRUST_DOMAIN = %s
 
 	// --- Collector: READ permissive (unauthenticated condor_status), DAEMON --
 	// and so ADVERTISE_STARTD -- requires IDTOKENS auth + encryption + integrity.
-	port := freePort(t)
-	addr := fmt.Sprintf("127.0.0.1:%d", port)
 	collDir := filepath.Join(tmp, "coll")
 	if err := os.MkdirAll(filepath.Join(collDir, "log"), 0o755); err != nil {
 		t.Fatal(err)
 	}
+	addrFile := filepath.Join(collDir, "log", ".collector_address")
 	collCfg := filepath.Join(tmp, "coll_config")
 	writeFile(t, collCfg, fmt.Sprintf(`
 RELEASE_DIR = %s
 LOCAL_DIR = %s
 LOG = %s/log
 COLLECTOR_LOG = %s/log/CollectorLog
-COLLECTOR_ADDRESS_FILE = %s/log/.collector_address
+COLLECTOR_ADDRESS_FILE = %s
 USE_SHARED_PORT = False
 CONDOR_VIEW_HOST =
 SEC_PASSWORD_DIRECTORY = %s
@@ -124,9 +122,9 @@ ALLOW_READ = *
 ALLOW_ADVERTISE_STARTD = advertise@%s
 ALLOW_DAEMON = condor@* condor_pool@*
 ALLOW_NEGOTIATOR = condor@* condor_pool@*
-`, releaseDir(t), collDir, collDir, collDir, collDir, passwdDir, poolKey, trustDomain, trustDomain))
+`, releaseDir(t), collDir, collDir, collDir, addrFile, passwdDir, poolKey, trustDomain, trustDomain))
 
-	startStandaloneCollector(t, collBin, collCfg, addr)
+	addr := startStandaloneCollector(t, collBin, collCfg, addrFile)
 
 	machineAd := filepath.Join(tmp, "machine.ad")
 	writeFile(t, machineAd, `MyType = "Machine"
@@ -261,15 +259,15 @@ Activity = "Idle"
 }
 
 // startStandaloneCollector launches the htc-collector binary as a standalone
-// process on addr with the given config, and waits until it is accepting
-// connections. It is torn down at test end.
-func startStandaloneCollector(t *testing.T, bin, configFile, addr string) {
+// process on an ephemeral port with the given config, waits for it to write
+// addrFile, and returns its address. It is torn down at test end.
+func startStandaloneCollector(t *testing.T, bin, configFile, addrFile string) string {
 	t.Helper()
 	logf, err := os.Create(configFile + ".stdio.log")
 	if err != nil {
 		t.Fatal(err)
 	}
-	cmd := exec.Command(bin, "-listen", addr, "-debug")
+	cmd := exec.Command(bin, "-listen", "127.0.0.1:0", "-debug")
 	cmd.Env = append(os.Environ(), "CONDOR_CONFIG="+configFile)
 	cmd.Stdout, cmd.Stderr = logf, logf
 	if err := cmd.Start(); err != nil {
@@ -287,15 +285,11 @@ func startStandaloneCollector(t *testing.T, bin, configFile, addr string) {
 		_ = logf.Close()
 	})
 
-	deadline := time.Now().Add(30 * time.Second)
-	for time.Now().Before(deadline) {
-		if c, err := net.DialTimeout("tcp", addr, time.Second); err == nil {
-			_ = c.Close()
-			return
-		}
-		time.Sleep(200 * time.Millisecond)
+	addr, err := waitAddressFile(addrFile, 30*time.Second, nil)
+	if err != nil {
+		t.Fatalf("standalone collector did not start: %v", err)
 	}
-	t.Fatalf("standalone collector never listened on %s", addr)
+	return addr
 }
 
 // runCondorErr runs an HTCondor tool against configFile and returns its combined

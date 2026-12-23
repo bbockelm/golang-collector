@@ -7,7 +7,6 @@ package integration
 import (
 	"crypto/rand"
 	"fmt"
-	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -26,8 +25,6 @@ func TestGoCollectorDBBackendRestartResume(t *testing.T) {
 	tmp := t.TempDir()
 	collBin := buildGoCollector(t, tmp)
 	dbPath := filepath.Join(tmp, "collector-db")
-	port := freePort(t)
-	addr := fmt.Sprintf("127.0.0.1:%d", port)
 
 	// Permissive security so condor_advertise/condor_status work without tokens;
 	// the point under test is persistence, not auth. COLLECTOR_STORE=embedded persists
@@ -52,13 +49,14 @@ func TestGoCollectorDBBackendRestartResume(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	addrFile := filepath.Join(collDir, "log", ".collector_address")
 	collCfg := filepath.Join(tmp, "coll_config")
 	writeFile(t, collCfg, fmt.Sprintf(`
 RELEASE_DIR = %s
 LOCAL_DIR = %s
 LOG = %s/log
 COLLECTOR_LOG = %s/log/CollectorLog
-COLLECTOR_ADDRESS_FILE = %s/log/.collector_address
+COLLECTOR_ADDRESS_FILE = %s
 USE_SHARED_PORT = False
 CONDOR_VIEW_HOST =
 COLLECTOR_STORE = embedded
@@ -70,7 +68,7 @@ SEC_DEFAULT_CRYPTO_METHODS = AES
 ALLOW_READ = *
 ALLOW_ADVERTISE = *
 ALLOW_DAEMON = *
-`, releaseDir(t), collDir, collDir, collDir, collDir, dbPath, passwdDir))
+`, releaseDir(t), collDir, collDir, collDir, addrFile, dbPath, passwdDir))
 
 	clientCfg := filepath.Join(tmp, "client_config")
 	writeFile(t, clientCfg, fmt.Sprintf(`
@@ -91,7 +89,7 @@ Activity = "Idle"
 `)
 
 	// --- First run: advertise an ad, confirm it is visible. ---
-	stop1 := startDBCollector(t, collBin, collCfg, addr)
+	addr, stop1 := startDBCollector(t, collBin, collCfg, addrFile)
 	if out, err := runCondorErr(clientCfg, 30*time.Second, "condor_advertise", "-pool", addr, "UPDATE_STARTD_AD", machineAd); err != nil {
 		t.Fatalf("advertise failed: %v\n%s", err, out)
 	}
@@ -100,9 +98,10 @@ Activity = "Idle"
 	}
 	t.Log("ad advertised and visible in first collector run")
 
-	// --- Restart: stop the collector, start a new process on the same db path. ---
+	// --- Restart: stop the collector, start a new process on the same db path.
+	// It binds a new ephemeral port, so take the address from its address file. ---
 	stop1()
-	stop2 := startDBCollector(t, collBin, collCfg, addr)
+	addr, stop2 := startDBCollector(t, collBin, collCfg, addrFile)
 	defer stop2()
 
 	// The ad must still be there -- reloaded from the database, not re-advertised
@@ -129,16 +128,21 @@ func statusHasPersisted(t *testing.T, clientCfg, addr string, timeout time.Durat
 	return false
 }
 
-// startDBCollector starts the htc-collector binary on addr with the given config
-// and waits until it is accepting connections. It returns a stop function that
-// terminates the process (and waits for it), so a test can restart it.
-func startDBCollector(t *testing.T, bin, configFile, addr string) (stop func()) {
+// startDBCollector starts the htc-collector binary on an ephemeral port with the
+// given config and waits for it to write addrFile. It returns the collector's
+// address and a stop function that terminates the process (and waits for it), so
+// a test can restart it.
+func startDBCollector(t *testing.T, bin, configFile, addrFile string) (addr string, stop func()) {
 	t.Helper()
+	// A restart reuses the directory: drop the previous run's address.
+	if err := os.Remove(addrFile); err != nil && !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
 	logf, err := os.OpenFile(configFile+".stdio.log", os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
 	if err != nil {
 		t.Fatal(err)
 	}
-	cmd := exec.Command(bin, "-listen", addr)
+	cmd := exec.Command(bin, "-listen", "127.0.0.1:0")
 	cmd.Env = append(os.Environ(), "CONDOR_CONFIG="+configFile)
 	cmd.Stdout, cmd.Stderr = logf, logf
 	if err := cmd.Start(); err != nil {
@@ -163,15 +167,10 @@ func startDBCollector(t *testing.T, bin, configFile, addr string) (stop func()) 
 	}
 	t.Cleanup(stop)
 
-	deadline := time.Now().Add(30 * time.Second)
-	for time.Now().Before(deadline) {
-		if c, err := net.DialTimeout("tcp", addr, time.Second); err == nil {
-			_ = c.Close()
-			return stop
-		}
-		time.Sleep(200 * time.Millisecond)
+	addr, err = waitAddressFile(addrFile, 30*time.Second, nil)
+	if err != nil {
+		stop()
+		t.Fatalf("collector did not start: %v", err)
 	}
-	stop()
-	t.Fatalf("collector never listened on %s", addr)
-	return stop
+	return addr, stop
 }

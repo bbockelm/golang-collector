@@ -113,8 +113,8 @@ func cppCollectorBinary() string {
 	return ""
 }
 
-// startCppCollector spawns a standalone C++ condor_collector on a free port with
-// a minimal plaintext, unauthenticated config -- matching a plaintext Go client
+// startCppCollector spawns a standalone C++ condor_collector on an ephemeral port
+// with a minimal plaintext, unauthenticated config -- matching a plaintext Go client
 // so the two are directly comparable. It returns the collector's address once it
 // is accepting and processing ads.
 func startCppCollector(tb testing.TB) (addr string, stop func()) {
@@ -130,13 +130,7 @@ func startCppCollector(tb testing.TB) (addr string, stop func()) {
 		tb.Fatal(err)
 	}
 
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		tb.Fatal(err)
-	}
-	port := l.Addr().(*net.TCPAddr).Port
-	l.Close()
-
+	addrFile := filepath.Join(logDir, ".collector_address")
 	cfg := fmt.Sprintf(`
 LOG = %[1]s
 SPOOL = %[2]s
@@ -144,8 +138,8 @@ LOCK = %[2]s
 RUN = %[2]s
 EXECUTE = %[2]s
 COLLECTOR_LOG = $(LOG)/CollectorLog
-COLLECTOR_HOST = 127.0.0.1:%[3]d
-COLLECTOR_ADDRESS_FILE = $(LOG)/.collector_address
+COLLECTOR_HOST = 127.0.0.1:0
+COLLECTOR_ADDRESS_FILE = %[3]s
 USE_SHARED_PORT = FALSE
 ENABLE_IPV6 = FALSE
 NETWORK_INTERFACE = 127.0.0.1
@@ -161,14 +155,16 @@ SEC_DEFAULT_AUTHENTICATION_METHODS = ANONYMOUS
 ALLOW_READ = *
 ALLOW_WRITE = *
 ALLOW_ADVERTISE_STARTD = *
-`, logDir, dir, port)
+`, logDir, dir, addrFile)
 	cfgPath := filepath.Join(dir, "condor_config")
 	if err := os.WriteFile(cfgPath, []byte(cfg), 0o644); err != nil {
 		tb.Fatal(err)
 	}
 
 	logf, _ := os.Create(filepath.Join(dir, "stdio"))
-	cmd := exec.Command(bin, "-f", "-p", fmt.Sprint(port))
+	// No -p: DaemonCore binds an ephemeral port and writes it to
+	// COLLECTOR_ADDRESS_FILE ("-p 0" would mean no command socket at all).
+	cmd := exec.Command(bin, "-f")
 	cmd.Env = append(os.Environ(), "CONDOR_CONFIG="+cfgPath)
 	cmd.Stdout = logf
 	cmd.Stderr = logf
@@ -183,7 +179,12 @@ ALLOW_ADVERTISE_STARTD = *
 		}
 	}
 
-	addr = fmt.Sprintf("127.0.0.1:%d", port)
+	addr, err := waitAddressFile(addrFile, 20*time.Second)
+	if err != nil {
+		cl, _ := os.ReadFile(filepath.Join(logDir, "CollectorLog"))
+		stop()
+		tb.Fatalf("condor_collector did not start: %v\n%s", err, tailBytes(cl, 1500))
+	}
 	// Readiness: advertise one ad and query it back until it round-trips.
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()

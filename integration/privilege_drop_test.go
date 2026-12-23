@@ -97,8 +97,6 @@ func TestCollectorPrivilegeDrop(t *testing.T) {
 	// mode so the "condor cannot read it" premise of (c) is explicit.
 	assertRootOwned0600(t, keyFile)
 
-	port := freePort(t)
-	collAddr := fmt.Sprintf("127.0.0.1:%d", port)
 	addrFile := filepath.Join(logDir, ".collector_address")
 	dbPath := filepath.Join(spoolDir, "sessions_collector.db")
 	sbin := filepath.Dir(mustLookPath(t, "condor_master"))
@@ -106,7 +104,9 @@ func TestCollectorPrivilegeDrop(t *testing.T) {
 
 	cfg := fmt.Sprintf(`
 CONDOR_HOST = 127.0.0.1
-COLLECTOR_HOST = %s
+# Port 0: the master starts condor_shared_port, which fronts the collector, on
+# an ephemeral port; the collector's address file then carries the real one.
+COLLECTOR_HOST = 127.0.0.1:0
 RELEASE_DIR = %s
 LIBEXEC = %s
 LOCAL_DIR = %s
@@ -140,7 +140,7 @@ ALLOW_READ = *
 ALLOW_WRITE = *
 ALLOW_DAEMON = *
 ALLOW_ADMINISTRATOR = *
-`, collAddr, releaseDir(t), libexec, tmp, logDir, spoolDir, lockDir, lockDir, execDir, sbin,
+`, releaseDir(t), libexec, tmp, logDir, spoolDir, lockDir, lockDir, execDir, sbin,
 		logDir, goBin, logDir, addrFile, passwdDir, dbPath)
 
 	cfgPath := filepath.Join(tmp, "condor_config")
