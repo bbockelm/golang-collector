@@ -1,0 +1,44 @@
+name: Fleet CM rehearsal
+
+# Runs test/fleet: the htc-fleet central manager's configuration on the
+# official HTCondor images, with htc-collector built from this checkout, an
+# access point that flocks to it and a machine behind NAT. Once with
+# htc-collector's embedded negotiator, once with condor_negotiator.
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  rehearsal:
+    name: Rehearsal (${{ matrix.negotiator }} negotiator)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        negotiator: [ go, cpp ]
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+    # Builds the golang-collector image from the checkout (not pushed), runs
+    # the rehearsal, and on failure prints every container's logs.
+    - name: Run the rehearsal
+      env:
+        LOG_DIR: ${{ runner.temp }}/fleet-rehearsal-logs
+      run: test/fleet/run.sh ${{ matrix.negotiator }}
+
+    - name: Upload the logs
+      if: always()
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: fleet-rehearsal-logs-${{ matrix.negotiator }}
+        path: ${{ runner.temp }}/fleet-rehearsal-logs
+        if-no-files-found: ignore
