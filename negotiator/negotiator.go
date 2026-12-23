@@ -90,9 +90,9 @@ type Negotiator struct {
 	cfg Config
 	log *slog.Logger
 
-	// wake is the RESCHEDULE signal: buffered depth 1 so a burst of
-	// RESCHEDULEs collapses into one pending early cycle, exactly like the
-	// C++ GotRescheduleCmd flag (matchmaker.cpp:989).
+	// wake is the RESCHEDULE / Wake signal: buffered depth 1 so a burst of
+	// them collapses into one pending early cycle, exactly like the C++
+	// GotRescheduleCmd flag (matchmaker.cpp:989).
 	wake chan struct{}
 
 	mu        sync.Mutex
@@ -562,12 +562,23 @@ func (n *Negotiator) handleSetPriorityFactor(ctx context.Context, c *cedarserver
 // RESCHEDULEs before the cycle starts collapse into one, and the cycle-delay/
 // min-interval guards still apply.
 func (n *Negotiator) handleReschedule(ctx context.Context, c *cedarserver.Conn) error {
+	n.Wake("RESCHEDULE received")
+	return nil
+}
+
+// Wake asks for an early negotiation cycle from inside the process, exactly as
+// a RESCHEDULE does: it shares RESCHEDULE's depth-1 signal, so wakes and
+// RESCHEDULEs that arrive before the cycle starts collapse into one, and the
+// NEGOTIATOR_CYCLE_DELAY / NEGOTIATOR_MIN_INTERVAL guards still apply. reason
+// is logged when this call queues the cycle; a wake while one is already
+// pending is dropped silently. Safe for concurrent use, and before
+// StartBackground (the cycle then runs once the loop starts).
+func (n *Negotiator) Wake(reason string) {
 	select {
 	case n.wake <- struct{}{}:
-		n.log.Info("negotiator: RESCHEDULE received; scheduling an early cycle")
+		n.log.Info("negotiator: scheduling an early cycle", "reason", reason)
 	default: // one already pending
 	}
-	return nil
 }
 
 // ---------------------------------------------------------------------------
@@ -592,7 +603,7 @@ func (n *Negotiator) StartBackground(ctx context.Context) func() {
 // cycleLoop is the negotiation timer (C++ negotiation_timerID). The first
 // cycle runs immediately (Register_Timer(0, NegotiatorInterval)); afterwards
 // the timer re-arms to max(CycleDelay, Interval - lastCycleDuration)
-// (matchmaker.cpp:2160-2166). A RESCHEDULE wake fires it early. Both paths
+// (matchmaker.cpp:2160-2166). A RESCHEDULE or Wake fires it early. Both paths
 // then pass the design-doc 4.1 guards: a cycle never starts sooner than
 // CycleDelay after the previous one COMPLETED or MinInterval after it STARTED
 // (matchmaker.cpp:1868-1880 defers the timer rather than dropping the fire).
