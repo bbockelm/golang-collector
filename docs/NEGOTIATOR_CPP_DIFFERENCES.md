@@ -240,8 +240,10 @@ divergence:
   (END_NEGOTIATE, or nothing after a bare NO_MORE_JOBS), then a delivery round
   that sends the matches and rejections for that list and fetches more only if
   the list ran out before NO_MORE_JOBS (`prefetchResourceRequestLists`,
-  `startNegotiate`, `ResourceRequestList::tryRetrieve`). The schedd resolves a
-  delivery round's matches by the request id they carry. With
+  `startNegotiate`, `ResourceRequestList::tryRetrieve`). A match carries only
+  the request's representative job id; the schedd gives it to that job if it is
+  still idle and unmatched, else to another of the submitter's jobs
+  (`scheduler_handleMatch`, `FindRunnableJob`). With
   `NEGOTIATOR_PREFETCH_REQUESTS = false` a submitter gets one round per spin.
   The replay harness (`integration/negotiator_replay_test.go`, "sessions")
   requires both negotiators to hold at most one session open.
