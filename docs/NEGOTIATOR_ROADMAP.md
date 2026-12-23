@@ -337,6 +337,7 @@ Not ported:
 
 Ported or not applicable: HTCONDOR-3904 (zeroed usage counters), HTCONDOR-3998
 (Go already clamps the priority factor and computes no absolute share),
-HTCONDOR-4136 and the HTCONDOR-3247 `returnPrioFactor` fix (Go has no match
-password session and no such reply bug), HTCONDOR-4067 (ClassAdLog fsyncs), and
-refactors and build changes.
+HTCONDOR-4136 (the submitter ad's Capability session is used only while
+`SEC_ENABLE_MATCH_PASSWORD_AUTHENTICATION` is on), the HTCONDOR-3247
+`returnPrioFactor` fix (Go has no such reply bug), HTCONDOR-4067 (ClassAdLog
+fsyncs), and refactors and build changes.

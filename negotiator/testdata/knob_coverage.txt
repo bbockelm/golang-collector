@@ -31,7 +31,6 @@ NEGOTIATOR_CLASSAD_USER_MAP_NAMES gap PRIORITY_FACTOR_AUTHORIZATION user map for
 NEGOTIATOR_READ_CONFIG_BEFORE_CYCLE gap reread configuration before each cycle
 NEGOTIATOR_TIMEOUT gap socket timeout for schedd and startd connections
 NEGOTIATOR_UPDATE_AFTER_CYCLE gap advertise the NegotiatorAd after every cycle
-SEC_ENABLE_MATCH_PASSWORD_AUTHENTICATION gap CLIENT authorization for submit-side match sessions
 
 # Performance and testing knobs with no Go counterpart.
 HFS_MAX_ALLOCATION_ROUNDS ignored pre-8.x alias of GROUP_QUOTA_MAX_ALLOCATION_ROUNDS

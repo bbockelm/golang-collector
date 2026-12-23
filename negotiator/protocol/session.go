@@ -74,6 +74,11 @@ type session struct {
 	scheddAddr  string
 	submitterAd *classad.ClassAd
 	legacy      bool
+	// capability is the submitter ad's Capability when match-password
+	// authentication is on (a secret: never logged), and capPeer the schedd
+	// address its session is registered for.
+	capability string
+	capPeer    string
 
 	hdr  *negotiator.NegotiateHeader
 	key  cacheKey
@@ -110,6 +115,12 @@ func (s *session) Begin(ctx context.Context, hdr *negotiator.NegotiateHeader) er
 	s.peerEnded = false
 
 	if wc := s.f.take(s.key); wc != nil {
+		if inc := capIncarnation(s.capability); inc != "" && wc.incarnation != "" && wc.incarnation != inc {
+			// The capability names a different schedd process (it restarted):
+			// the kept socket belongs to the old one.
+			wc.close()
+			return s.dialFresh(ctx)
+		}
 		s.attach(wc, false)
 		s.reused = true
 		s.progressed = false
@@ -160,15 +171,43 @@ func (s *session) WireBytes() (sent, received uint64) {
 
 // dialFresh establishes a new authenticated, encrypted session (the NEGOTIATE
 // command int rides the handshake) and sends the header as a standalone message.
+//
+// When the submitter ad carries a Capability, the command starts on the
+// security session it describes rather than authenticating, as
+// Matchmaker::startNegotiateProtocol does (matchmaker.cpp: startCommand with
+// the capability's secSessionId). A failure on that session fails the dial;
+// there is no fallback to authentication, as in C++. A capability cedar cannot
+// import (a cipher other than AES-GCM) is logged and the dial authenticates
+// instead.
 func (s *session) dialFresh(ctx context.Context) error {
 	cfg := *s.f.sec // copy: never mutate the factory's shared config
 	cfg.Command = commands.NEGOTIATE
 
+	var incarnation, claim string
+	if s.capability != "" {
+		claim = publicClaimID(s.capability)
+		sid, err := s.f.importCapability(s.capability, s.capPeer)
+		if err != nil {
+			s.f.log.Warn("negotiate: cannot use the schedd's match session; authenticating instead",
+				"schedd", s.scheddName, "addr", s.scheddAddr, "claim", claim, "error", err)
+			claim = ""
+		} else {
+			cfg.SessionCache = s.f.claims
+			cfg.SessionID = sid
+			incarnation = capIncarnation(s.capability)
+			s.f.log.Debug("negotiate: dialing schedd on its match session",
+				"schedd", s.scheddName, "addr", s.scheddAddr, "claim", claim)
+		}
+	}
+
 	cl, err := client.ConnectAndAuthenticate(ctx, s.scheddAddr, &cfg)
 	if err != nil {
+		if claim != "" {
+			return fmt.Errorf("negotiate: dialing schedd %s on match session %s: %w", s.scheddAddr, claim, err)
+		}
 		return fmt.Errorf("negotiate: dialing schedd %s: %w", s.scheddAddr, err)
 	}
-	s.attach(&warmConn{client: cl, stream: cl.GetStream()}, true)
+	s.attach(&warmConn{client: cl, stream: cl.GetStream(), incarnation: incarnation}, true)
 	s.reused = false
 	s.progressed = false
 	return s.sendHeader(ctx, false)

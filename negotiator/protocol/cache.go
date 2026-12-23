@@ -1,7 +1,10 @@
 package protocol
 
 import (
+	"log/slog"
+	"strings"
 	"sync"
+	"time"
 
 	"github.com/PelicanPlatform/classad/classad"
 
@@ -26,6 +29,17 @@ type Factory struct {
 	// legacy forces one-at-a-time SEND_JOB_INFO fetching for pre-8.3.0 schedds
 	// (USE_RESOURCE_REQUEST_COUNTS off); default false uses the batched RRL.
 	legacy bool
+	// matchPassword is SEC_ENABLE_MATCH_PASSWORD_AUTHENTICATION: dial a schedd
+	// on the security session its submitter ad's Capability carries.
+	matchPassword bool
+	log           *slog.Logger
+
+	// claims holds the sessions imported from submitter-ad capabilities. It is
+	// separate from sec's cache so a claim session is only ever used by naming
+	// it, never picked up by a command-map lookup on an ordinary dial.
+	claims    *security.SessionCache
+	claimsMu  sync.Mutex
+	lastSweep time.Time
 
 	mu   sync.Mutex
 	warm map[cacheKey]*warmConn
@@ -41,6 +55,10 @@ type cacheKey struct {
 type warmConn struct {
 	client *client.HTCondorClient
 	stream *stream.Stream
+	// incarnation identifies the schedd process whose capability session the
+	// socket was opened on (see capIncarnation); "" when it authenticated
+	// normally.
+	incarnation string
 }
 
 func (w *warmConn) close() {
@@ -60,14 +78,48 @@ func WithNegotiatorName(name string) Option { return func(f *Factory) { f.negoti
 // batched SEND_RESOURCE_REQUEST_LIST (for schedds older than 8.3.0).
 func WithLegacyFetch() Option { return func(f *Factory) { f.legacy = true } }
 
-// NewFactory builds a session factory. sec is the NEGOTIATOR-level security
-// config used to dial schedds (the match-password session in production); the
-// factory copies it per dial and stamps Command=NEGOTIATE, never mutating the
-// caller's config.
+// WithMatchPassword sets SEC_ENABLE_MATCH_PASSWORD_AUTHENTICATION (default
+// true): when on, a schedd whose submitter ad carries Capability is dialed on
+// that security session instead of authenticating.
+func WithMatchPassword(enabled bool) Option { return func(f *Factory) { f.matchPassword = enabled } }
+
+// WithLogger sets the logger for session-level warnings.
+func WithLogger(l *slog.Logger) Option {
+	return func(f *Factory) {
+		if l != nil {
+			f.log = l
+		}
+	}
+}
+
+// KnobOptions reads the factory's configuration knobs:
+// SEC_ENABLE_MATCH_PASSWORD_AUTHENTICATION (matchmaker.cpp
+// Matchmaker::reinitialize, default true).
+func KnobOptions(get func(string) (string, bool)) []Option {
+	enabled := true
+	if v, ok := get("SEC_ENABLE_MATCH_PASSWORD_AUTHENTICATION"); ok {
+		switch strings.ToLower(strings.TrimSpace(v)) {
+		case "true", "t", "yes", "y", "1":
+			enabled = true
+		case "false", "f", "no", "n", "0":
+			enabled = false
+		}
+	}
+	return []Option{WithMatchPassword(enabled)}
+}
+
+// NewFactory builds a session factory. sec is the security config used to
+// dial schedds; the factory copies it per dial and stamps Command=NEGOTIATE,
+// never mutating the caller's config. A schedd whose submitter ad carries a
+// Capability is dialed on that session instead (see WithMatchPassword), with
+// sec's crypto requirements.
 func NewFactory(sec *security.SecurityConfig, opts ...Option) *Factory {
 	f := &Factory{
-		sec:  sec,
-		warm: make(map[cacheKey]*warmConn),
+		sec:           sec,
+		matchPassword: true,
+		log:           slog.Default(),
+		claims:        security.NewSessionCache(),
+		warm:          make(map[cacheKey]*warmConn),
 	}
 	for _, o := range opts {
 		o(f)
@@ -78,7 +130,7 @@ func NewFactory(sec *security.SecurityConfig, opts ...Option) *Factory {
 // Session returns a ScheddSession for one submitter/schedd pair. The socket is
 // bound lazily in Begin (reused from the cache or freshly dialed).
 func (f *Factory) Session(submitter, scheddName, scheddAddr string, submitterAd *classad.ClassAd) negotiator.ScheddSession {
-	return &session{
+	s := &session{
 		f:           f,
 		submitter:   submitter,
 		scheddName:  scheddName,
@@ -86,6 +138,8 @@ func (f *Factory) Session(submitter, scheddName, scheddAddr string, submitterAd 
 		submitterAd: submitterAd,
 		legacy:      f.legacy,
 	}
+	s.capability, s.capPeer = f.submitterCapability(submitterAd, scheddAddr)
+	return s
 }
 
 // take removes and returns a warm session for key, or nil if none is cached.
