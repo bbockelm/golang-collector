@@ -187,7 +187,7 @@ p-slot — consumption policies (`CP_MATCH_COST`, `cp_deduct_assets`, deducting
 (skip `jobsInSlot` subsequent identical requests). The MVP intentionally does
 NOT split at the negotiator (the EP carves dslots via claim leftovers).
 
-**Where:** `negotiator/matchmaker/slotview.go` (deduct/persist p-slot capacity),
+**Where:** `negotiator/matchmaker/slotview.go` (deduct p-slot capacity and keep the slot live),
 `negotiator/accountant` (the `_cp_match_%03d` Resource-key shape is already
 noted). Make it opt-in so default behavior (hand the whole p-slot to the schedd)
 is unchanged.
@@ -299,8 +299,8 @@ Smaller cycle-side C++ features, each independent:
   (no-reeval snapshots pass through untouched), a bounded per-machine stash, and
   wired into both the standalone daemon and the embedded collector. Covered by
   `reeval_test.go`. Not ported: the per-*match* `reeval(offer)` + rotate-to-end
-  round-robin (matchmaker.cpp:4478) -- that is p-slot-consumption territory
-  (roadmap #6), and is a no-op without an in-cycle mutable p-slot model.
+  round-robin (matchmaker.cpp:4815-4825). C++ keeps a matched `WantAdRevaluate`
+  offer live and bumps its `CurMatches`; Go drops it like any matched slot.
 - **Flocking `SubmitterTag` requirement — ✅ DONE.** `KeepSubmitter` now rejects a
   submitter ad missing `SubmitterTag` (matchmaker.cpp:3996; every schedd since
   7.5.4 sets it, often ""), matching the C++ refusal to negotiate an ad without

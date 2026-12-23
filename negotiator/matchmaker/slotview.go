@@ -13,10 +13,11 @@ import (
 //
 //   - The canonical scan order is fixed once (snapshot order); each slot's
 //     ScanIndex is its position in that order and never changes for the cycle.
-//   - Consume removes a matched static slot from the view. A partitionable slot
-//     (PartitionableSlot == true) is NOT removed: it stays a candidate for
-//     further requests this cycle (the negotiator never splits a p-slot; the EP
-//     carves dslots via claim-leftovers).
+//   - Consume removes a matched slot from the view, partitionable or not: the
+//     C++ negotiator drops a matched offer for the rest of the cycle unless a
+//     consumption policy deducted the match from it (matchmaker.cpp:4805-4830),
+//     and consumption policies are not implemented here. The schedd fills the
+//     rest of a matched p-slot through claim leftovers.
 //   - ClaimID resolves the single-use claim secret for a slot from the
 //     snapshot's private-ad map.
 //
@@ -31,29 +32,22 @@ type SlotView struct {
 
 	mu    sync.RWMutex
 	live  []bool
-	pslot []bool
 	nlive int
 }
 
 var _ negotiator.SlotView = (*SlotView)(nil)
 
-// NewSlotView builds a view over snap. All slots start live; each slot is
-// classified once as partitionable or not (so Consume can honor p-slot
-// persistence without re-evaluating the ad).
+// NewSlotView builds a view over snap with every slot live.
 func NewSlotView(snap *negotiator.PoolSnapshot) *SlotView {
 	n := len(snap.Slots)
 	sv := &SlotView{
 		snap:  snap,
 		slots: snap.Slots,
 		live:  make([]bool, n),
-		pslot: make([]bool, n),
 		nlive: n,
 	}
-	for i, s := range snap.Slots {
+	for i := range sv.live {
 		sv.live[i] = true
-		if b, ok := s.EvaluateAttrBool("PartitionableSlot"); ok && b {
-			sv.pslot[i] = true
-		}
 	}
 	return sv
 }
@@ -80,16 +74,12 @@ func (sv *SlotView) Scan(fn func(i int, slot *classad.ClassAd) bool) {
 	}
 }
 
-// Consume removes candidate i from the view. Partitionable slots persist
-// (design doc 4.4); out-of-range or already-consumed indices are no-ops.
+// Consume removes candidate i from the view; out-of-range or already-consumed
+// indices are no-ops.
 func (sv *SlotView) Consume(i int) {
 	sv.mu.Lock()
 	defer sv.mu.Unlock()
 	if i < 0 || i >= len(sv.live) || !sv.live[i] {
-		return
-	}
-	if sv.pslot[i] {
-		// p-slot: stays in the candidate set for further matches this cycle.
 		return
 	}
 	sv.live[i] = false

@@ -322,13 +322,13 @@ The negotiator NEVER splits a p-slot:
 
 - A request matches the p-slot ad directly (its `Requirements` check
   `RequestCpus <= Cpus` etc. against the p-slot's advertised totals).
-- On match the p-slot ad **stays in the candidate set** (it can match further
-  requests this cycle); with consumption policies the C++ deducts assets from
-  the ad in place (`cp_deduct_assets`) — deferred for us along with CP support.
-  MVP behavior matches stock non-CP HTCondor: hand the whole p-slot + claim to
-  the schedd once per request group, optionally skipping
+- On match the p-slot ad **leaves the candidate set** for the rest of the
+  cycle, like a static slot (matchmaker.cpp:4805-4830). With consumption
+  policies the C++ instead deducts assets from the ad in place
+  (`cp_deduct_assets`) and keeps it; that is deferred along with CP support.
+  `NEGOTIATOR_DEPTH_FIRST` (default false, not implemented) would also skip
   `jobsInSlot = min(availCpus/reqCpus, availMem/reqMem)` subsequent identical
-  requests when `NEGOTIATOR_DEPTH_FIRST` (default false).
+  requests.
 - Header ad advertises `MatchClaimedPSlots=true`; the schedd + startd do the
   dslot carve via the claim-leftovers protocol.
 

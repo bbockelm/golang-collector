@@ -286,11 +286,14 @@ func TestSlotWeight(t *testing.T) {
 	}
 }
 
-// ---- p-slot persistence ----------------------------------------------------
+// ---- p-slot consumption ----------------------------------------------------
 
-func TestPslotPersistence(t *testing.T) {
+// TestConsumeRemovesPslot: a matched partitionable slot leaves the view like a
+// static one (C++ erases the offer from startdAds unless a consumption policy
+// deducted the match, matchmaker.cpp:4805-4830).
+func TestConsumeRemovesPslot(t *testing.T) {
 	// idx0 is a partitionable slot, idx1 is static. Both match; equal ranks so
-	// first-seen (idx0, the pslot) always wins.
+	// first-seen (idx0, the pslot) wins first.
 	view := viewOf(
 		mustAd(t, "[ Requirements = true; PartitionableSlot = true; Name = \"pslot\"; StartdIpAddr = \"a\" ]"),
 		mustAd(t, "[ Requirements = true; Name = \"static\"; StartdIpAddr = \"b\" ]"),
@@ -298,31 +301,25 @@ func TestPslotPersistence(t *testing.T) {
 	job := reqOf(mustAd(t, "[ Requirements = true ]"))
 	m := mustNew(t, Config{})
 
-	// Match twice in a row; the pslot must persist and win both times.
-	for i := 0; i < 2; i++ {
+	for i, want := range []int{0, 1} {
 		c, _, err := m.Match(context.Background(), job, view, openLimits())
 		if err != nil {
 			t.Fatal(err)
 		}
-		if c == nil || c.ScanIndex != 0 {
-			t.Fatalf("round %d: want pslot idx0, got %+v", i, c)
+		if c == nil || c.ScanIndex != want {
+			t.Fatalf("round %d: want idx%d, got %+v", i, want, c)
 		}
-		view.Consume(c.ScanIndex) // consuming a pslot is a no-op
+		view.Consume(c.ScanIndex)
+		if got := view.Len(); got != 1-i {
+			t.Fatalf("round %d: Len=%d after consume, want %d", i, got, 1-i)
+		}
 	}
-	if view.Len() != 2 {
-		t.Fatalf("pslot consume should not shrink the view: Len=%d want 2", view.Len())
+	c, _, err := m.Match(context.Background(), job, view, openLimits())
+	if err != nil {
+		t.Fatal(err)
 	}
-
-	// Now consume the static slot; it must disappear.
-	view.Consume(1)
-	if view.Len() != 1 {
-		t.Fatalf("static consume: Len=%d want 1", view.Len())
-	}
-	// The only live slot left is the pslot at idx0.
-	seen := map[int]bool{}
-	view.Scan(func(i int, _ *classad.ClassAd) bool { seen[i] = true; return true })
-	if !seen[0] || seen[1] {
-		t.Fatalf("after consuming static: live set %v want {0}", seen)
+	if c != nil {
+		t.Fatalf("empty view matched %+v", c)
 	}
 }
 
@@ -528,7 +525,7 @@ func BenchmarkMatchScale(b *testing.B) {
 
 // BenchmarkPieSpin measures matchmaking throughput for a full pie spin: one
 // submitter's entire resource-request list matched against a 10k-slot pool with
-// consumption between requests (static winners drop out; p-slots persist). It is
+// consumption between requests (each winner drops out). It is
 // the closest microbenchmark to a cycle's matchmaking phase without the NEGOTIATE
 // protocol. The per-iteration SlotView rebuild is excluded from the timer.
 func BenchmarkPieSpin(b *testing.B) {

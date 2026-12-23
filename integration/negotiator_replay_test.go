@@ -272,20 +272,11 @@ PREEMPTION_REQUIREMENTS = RemoteUserPrio > SubmitterUserPrio * 1.2
 		},
 		{
 			// Partitionable slots, no consumption policies: each p-slot is
-			// matched whole (NEGOTIATOR_CPP_DIFFERENCES.md §2).
+			// matched once per cycle (matchmaker.cpp:4805-4830).
 			name:  "pslot_nopreempt",
 			knobs: noPreempt,
 			gen:   negtest.ReplayGenParams{Slots: 30, Submitters: 4, RRLDepth: 8, AutoClusters: 4, Partitionable: true},
 			seeds: []int64{51, 52, 53},
-			// C++ erases a matched offer from startdAds unless the match went
-			// through a consumption policy (matchmaker.cpp:4597-4616), so each
-			// p-slot is matched once per cycle. Go's SlotView.Consume keeps a
-			// p-slot live, so it hands the same p-slot (and claim id) to many
-			// requests, across submitters, in one cycle.
-			known: map[string]string{
-				"matches": "Go re-matches a partitionable slot within a cycle; C++ matches each p-slot once",
-				"rejects": "Go re-matches a partitionable slot within a cycle; C++ matches each p-slot once",
-			},
 		},
 	}
 
