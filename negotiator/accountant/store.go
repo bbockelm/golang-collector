@@ -201,13 +201,6 @@ func (s *Store) getInt(tbl table, key, attr string) (int64, bool) {
 	return 0, false
 }
 
-func (s *Store) getString(tbl table, key, attr string) (string, bool) {
-	if r := s.tables[tbl][key]; r != nil {
-		return r.getString(attr)
-	}
-	return "", false
-}
-
 func (s *Store) getRecord(tbl table, key string) (*record, bool) {
 	r, ok := s.tables[tbl][key]
 	return r, ok
