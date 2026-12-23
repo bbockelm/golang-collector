@@ -823,9 +823,10 @@ func collectorDBPath(cfg *config.Config) string {
 }
 
 // collectorListenAddr picks the fallback TCP bind address when not inheriting a
-// shared-port endpoint: the port from COLLECTOR_HOST (the collector's well-known
+// shared-port endpoint: host:port from COLLECTOR_HOST (the collector's well-known
 // address, how the C++ collector learns its port), else CONDOR_HOST, else the
-// -listen flag. Returns ":<port>" so it binds every interface.
+// -listen flag. Port 0 binds an ephemeral port, as in the C++ collector; the
+// address file then reports the port bound.
 func collectorListenAddr(cfg *config.Config, fallback string) string {
 	for _, key := range []string{"COLLECTOR_HOST", "CONDOR_HOST"} {
 		v, ok := cfg.Get(key)
@@ -835,7 +836,7 @@ func collectorListenAddr(cfg *config.Config, fallback string) string {
 		// COLLECTOR_HOST may be "host:port", a "<host:port>" sinful, or bare host.
 		v = strings.TrimPrefix(strings.TrimSuffix(strings.TrimSpace(v), ">"), "<")
 		host, port, err := net.SplitHostPort(v)
-		if err != nil || port == "" || port == "0" {
+		if err != nil || port == "" {
 			continue
 		}
 		if host == "" {
