@@ -281,7 +281,7 @@ func run() error {
 
 	log.Info(logging.DestinationGeneral, "golang-negotiator starting",
 		"listen", ln.Addr().String(), "collector", collectorHost,
-		"accountant_store", acctStore.Kind, "accountant_at", acctStore.Where, "under_master", d.UnderMaster())
+		"accountant_store", acctStore.Kind, "accountant_at", acctStore.Where, "accountant_encrypted", acctStore.Encrypted, "under_master", d.UnderMaster())
 
 	err = d.Serve(ctx, ln, az.Serve(srv, d.Slog()))
 	if cause := context.Cause(ctx); cause != nil && !errors.Is(cause, context.Canceled) {

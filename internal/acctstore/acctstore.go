@@ -3,6 +3,7 @@
 //
 //	ACCOUNTANT_STORE           embedded (default) | db | memory
 //	ACCOUNTANT_DB_PATH         embedded: the collection directory, default $(SPOOL)/accountant
+//	ACCOUNTANT_DB_ENCRYPTION   embedded: seal every value under the pool signing keys, default True
 //	ACCOUNTANT_DB_TABLE        db: the HTCondorDB table, default Accountant
 //	ACCOUNTANT_DB_HOST         db: a static database address
 //	ACCOUNTANT_DB_ADDRESS_FILE db: the database's address file, else
@@ -20,6 +21,7 @@ import (
 	"github.com/htcondor/golang-htcondor/config"
 
 	"github.com/bbockelm/golang-collector/internal/htcdb"
+	"github.com/bbockelm/golang-collector/internal/poolkeys"
 	"github.com/bbockelm/golang-collector/negotiator/accountant"
 	"github.com/bbockelm/golang-collector/store"
 )
@@ -31,6 +33,8 @@ type Settings struct {
 	// Where describes the location for the startup log: the directory, or the
 	// table and how the database is found.
 	Where string
+	// Encrypted reports that an embedded store seals its values.
+	Encrypted bool
 	// Backend is the opened backend; nil for memory.
 	Backend accountant.Backend
 	// GoLog is the Go JSON-lines log to import once ("" for none).
@@ -66,11 +70,15 @@ func Open(cfg *config.Config, log *slog.Logger) (*Settings, error) {
 			s.Kind, s.Where = "memory", "memory"
 			return s, nil
 		}
-		b, err := accountant.OpenLocalBackend(dir)
+		keys, err := poolkeys.Load(cfg, "ACCOUNTANT_DB_ENCRYPTION", "accountant: embedded store")
 		if err != nil {
 			return nil, err
 		}
-		s.Kind, s.Where, s.Backend = "embedded", dir, b
+		b, err := accountant.OpenLocalBackend(dir, keys)
+		if err != nil {
+			return nil, err
+		}
+		s.Kind, s.Where, s.Backend, s.Encrypted = "embedded", dir, b, b.Encrypted()
 	case "db", "database", "remote":
 		resolve, source, err := htcdb.AddrResolver(cfg, "ACCOUNTANT_DB_HOST", "ACCOUNTANT_DB_ADDRESS_FILE")
 		if err != nil {

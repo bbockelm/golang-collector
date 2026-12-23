@@ -38,6 +38,7 @@ import (
 	collector "github.com/bbockelm/golang-collector"
 	"github.com/bbockelm/golang-collector/internal/acctstore"
 	"github.com/bbockelm/golang-collector/internal/htcdb"
+	"github.com/bbockelm/golang-collector/internal/poolkeys"
 	"github.com/bbockelm/golang-collector/metrics"
 	"github.com/bbockelm/golang-collector/negotiator"
 	"github.com/bbockelm/golang-collector/negotiator/accountant"
@@ -501,7 +502,7 @@ func maybeStartEmbeddedNegotiator(ctx context.Context, d *daemon.Daemon, cfg *co
 			go dw.Run(ctx)
 		}
 		slog.Info("embedded negotiator enabled", "advertised_address", pubAddr,
-			"accountant_store", acctStore.Kind, "accountant_at", acctStore.Where, "wake_on_new_submitter", wakeOnNew)
+			"accountant_store", acctStore.Kind, "accountant_at", acctStore.Where, "accountant_encrypted", acctStore.Encrypted, "wake_on_new_submitter", wakeOnNew)
 		return func() { stop(); sf.CloseAll() }, nil
 	}
 
@@ -734,31 +735,6 @@ func queuePolicy(cfg *config.Config) store.QueuePolicy {
 	}
 }
 
-// embeddedDBKeys returns the pool signing keys that encrypt the embedded ad
-// database at rest. Encryption is on by default (COLLECTOR_DB_ENCRYPTION); the keys
-// come from SEC_PASSWORD_DIRECTORY, read as root -- the same source and mechanism
-// the session cache uses. When encryption is required but no keys are available it
-// is a fatal misconfiguration (rather than a silent fall back to plaintext); set
-// COLLECTOR_DB_ENCRYPTION=false to store ads unencrypted (e.g. for testing). It
-// returns nil keys when encryption is disabled, opening the database in plaintext.
-func embeddedDBKeys(cfg *config.Config) ([]store.KEK, error) {
-	if !configBool(cfg, "COLLECTOR_DB_ENCRYPTION", true) {
-		return nil, nil
-	}
-	raw, err := htcondor.LoadSigningKeys(cfg)
-	if err != nil {
-		return nil, fmt.Errorf("collector: embedded ad store encryption: loading pool signing keys: %w", err)
-	}
-	if len(raw) == 0 {
-		return nil, fmt.Errorf("collector: embedded ad store encryption is enabled but no pool signing keys are available (set SEC_PASSWORD_DIRECTORY, or COLLECTOR_DB_ENCRYPTION=false to store ads unencrypted)")
-	}
-	keys := make([]store.KEK, 0, len(raw))
-	for id, material := range raw {
-		keys = append(keys, store.KEK{ID: id, Material: material})
-	}
-	return keys, nil
-}
-
 // buildBaseBackend selects the underlying ad-store backend from COLLECTOR_STORE:
 // "memory" (in-memory, the default), "embedded" (a local database file), or "db"
 // (an external database daemon reached over CEDAR).
@@ -769,7 +745,7 @@ func buildBaseBackend(cfg *config.Config, log *logging.Logger) (store.Backend, e
 		return nil, nil
 	case "embedded", "local":
 		path := collectorDBPath(cfg)
-		keys, err := embeddedDBKeys(cfg)
+		keys, err := poolkeys.Load(cfg, "COLLECTOR_DB_ENCRYPTION", "collector: embedded ad store")
 		if err != nil {
 			return nil, err
 		}

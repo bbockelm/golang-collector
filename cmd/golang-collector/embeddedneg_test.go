@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/htcondor/cedar/commands"
+	"github.com/htcondor/cedar/security"
 	cedarserver "github.com/htcondor/cedar/server"
 	"github.com/htcondor/golang-htcondor/config"
 	"github.com/htcondor/golang-htcondor/daemon"
@@ -54,6 +55,11 @@ func TestEmbeddedNegotiatorDoesNotWaitForDatabase(t *testing.T) {
 	}
 	dead := ln.Addr().String()
 	_ = ln.Close()
+	// The embedded accountant store is encrypted under the pool signing key.
+	keyDir := t.TempDir()
+	if err := security.GeneratePoolSigningKey(filepath.Join(keyDir, "POOL")); err != nil {
+		t.Fatal(err)
+	}
 
 	for _, tc := range []struct {
 		name       string
@@ -61,7 +67,7 @@ func TestEmbeddedNegotiatorDoesNotWaitForDatabase(t *testing.T) {
 		registered bool
 	}{
 		{"db", map[string]string{"ACCOUNTANT_STORE": "db", "ACCOUNTANT_DB_HOST": dead}, false},
-		{"embedded", nil, true},
+		{"embedded", map[string]string{"SEC_PASSWORD_DIRECTORY": keyDir}, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			d, cfg := embeddedNegotiatorDaemon(t, tc.settings)

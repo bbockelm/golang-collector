@@ -93,6 +93,10 @@ ACCOUNTANT_DB_PATH = $(SPOOL)/accountant
   start fresh; `ACCOUNTANT_IMPORT_LOG = $(SPOOL)/Accountantnew.log` would
   carry them over once. Going back to condor_negotiator resumes from
   `Accountantnew.log` as it was at the cutover.
+- The accountant's values are sealed under the pool key in
+  `/etc/condor/passwords.d` (`ACCOUNTANT_DB_ENCRYPTION`, default `True`); the
+  collector reads it as root. A CM with no pool key needs
+  `ACCOUNTANT_DB_ENCRYPTION = False`.
 - `pre-exec.sh` stays: the collector, which now writes the accounting, runs as
   `condor`.
 - `NEGOTIATOR_INTERVAL` can stay at its default; the rehearsal sets 600 only

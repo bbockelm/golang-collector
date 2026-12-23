@@ -71,7 +71,9 @@ handling). Widening scope is Phase 7.
 ClassAds in one table. `ACCOUNTANT_STORE` selects where:
 
 - `embedded` (default): a single-shard ClassAd collection in
-  `ACCOUNTANT_DB_PATH` (default `$(SPOOL)/accountant`).
+  `ACCOUNTANT_DB_PATH` (default `$(SPOOL)/accountant`). Every attribute value
+  is sealed under the pool signing keys unless `ACCOUNTANT_DB_ENCRYPTION =
+  False`; record keys and attribute names are not.
 - `db`: the table `ACCOUNTANT_DB_TABLE` (default `Accountant`) in an
   HTCondorDB, found through `ACCOUNTANT_DB_HOST` or `ACCOUNTANT_DB_ADDRESS_FILE`.
   Negotiation waits until the table loads. Writes that fail stay queued and

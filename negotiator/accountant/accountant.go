@@ -79,6 +79,18 @@ const (
 	attrRoundRobinTime = "RoundRobinTime"
 )
 
+// storedAttrs lists every attribute the accountant writes to its records. An
+// encrypted local store seals these from the start; LocalBackend also seals any
+// other attribute a record carries before writing it.
+var storedAttrs = []string{
+	attrPriority, attrPriorityFactor, attrResourcesUsed, attrWeightedResourcesUsed,
+	attrHierWeightedResourcesUsed, attrUnchargedTime, attrWeightedUnchargedTime,
+	attrAccumulatedUsage, attrWeightedAccumulatedUsage, attrBeginUsageTime,
+	attrLastUsageTime, attrCeiling, attrFloor, attrLastUpdateTime, attrRemoteUser,
+	attrStartTime, attrSlotWeight, attrSubmitterShare, attrSubmitterLimit,
+	attrRoundRobinTime, attrLimitCount, attrMatchedConcurrencyLimits,
+}
+
 // slot ad attribute names.
 const (
 	slotName       = "Name"

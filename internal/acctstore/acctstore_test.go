@@ -1,12 +1,24 @@
 package acctstore
 
 import (
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/htcondor/cedar/security"
 	"github.com/htcondor/golang-htcondor/config"
 )
+
+// keyDir is a SEC_PASSWORD_DIRECTORY holding one pool signing key.
+func keyDir(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	if err := security.GeneratePoolSigningKey(filepath.Join(dir, "POOL")); err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
 
 func parse(t *testing.T, conf string) *config.Config {
 	t.Helper()
@@ -41,13 +53,16 @@ func TestGoLogFile(t *testing.T) {
 
 func TestOpen(t *testing.T) {
 	spool := t.TempDir()
-	cfg := parse(t, "SPOOL = "+spool+"\n")
+	cfg := parse(t, "SPOOL = "+spool+"\nSEC_PASSWORD_DIRECTORY = "+keyDir(t)+"\n")
 	s, err := Open(cfg, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if s.Kind != "embedded" || s.Where != filepath.Join(spool, "accountant") || s.Backend == nil {
-		t.Fatalf("default store = %+v, want embedded at $(SPOOL)/accountant", s)
+	if s.Kind != "embedded" || s.Where != filepath.Join(spool, "accountant") || s.Backend == nil || !s.Encrypted {
+		t.Fatalf("default store = %+v, want encrypted embedded at $(SPOOL)/accountant", s)
+	}
+	if _, err := os.Stat(filepath.Join(spool, "accountant", "masterkeys.json")); err != nil {
+		t.Errorf("the default store has no wrapped master key: %v", err)
 	}
 	// The directory is locked while open.
 	if _, err := Open(cfg, nil); err == nil {
@@ -74,6 +89,22 @@ func TestOpen(t *testing.T) {
 	}
 	if s.Where != "table NegB via address file /run/db.addr" {
 		t.Errorf("db store = %+v", s)
+	}
+	_ = s.Backend.Close()
+
+	// Encryption on (the default) with no pool signing key is a startup error
+	// that names the setting turning it off.
+	_, err = Open(parse(t, "SPOOL = "+t.TempDir()+"\nSEC_PASSWORD_DIRECTORY = "+t.TempDir()+"\n"), nil)
+	if err == nil || !strings.Contains(err.Error(), "ACCOUNTANT_DB_ENCRYPTION = False") {
+		t.Errorf("encryption with no signing key: err = %v, want one naming ACCOUNTANT_DB_ENCRYPTION", err)
+	}
+	plain := t.TempDir()
+	s, err = Open(parse(t, "SPOOL = "+plain+"\nACCOUNTANT_DB_ENCRYPTION = False\n"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.Encrypted {
+		t.Errorf("ACCOUNTANT_DB_ENCRYPTION = False opened an encrypted store: %+v", s)
 	}
 	_ = s.Backend.Close()
 

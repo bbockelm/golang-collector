@@ -240,9 +240,11 @@ if [[ $variant == go ]]; then
     log "the embedded negotiator woke for the new submitter (NEGOTIATOR_INTERVAL is 600)"
 
     spool=$(in_cm condor_config_val SPOOL | tr -d '\r')
-    in_cm grep -q 'embedded negotiator enabled.*accountant_store=embedded' /var/log/condor/CollectorLog ||
-        fail "the embedded negotiator did not open the embedded accountant store"
+    in_cm grep -q 'embedded negotiator enabled.*accountant_store=embedded.*accountant_encrypted=true' /var/log/condor/CollectorLog ||
+        fail "the embedded negotiator did not open an encrypted embedded accountant store"
     in_cm test -d "$spool/accountant/0" ||
         fail "no accountant collection in $spool/accountant"
-    log "the accountant state is a collection in $spool/accountant"
+    in_cm test -s "$spool/accountant/masterkeys.json" ||
+        fail "the accountant store's key is not wrapped under the pool key"
+    log "the accountant state is a collection in $spool/accountant, sealed under the pool key"
 fi

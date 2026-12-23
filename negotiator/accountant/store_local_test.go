@@ -19,7 +19,7 @@ import (
 
 func openLocal(t *testing.T, dir string) *LocalBackend {
 	t.Helper()
-	b, err := OpenLocalBackend(dir)
+	b, err := OpenLocalBackend(dir, nil)
 	if err != nil {
 		t.Fatalf("OpenLocalBackend: %v", err)
 	}
@@ -151,7 +151,7 @@ func TestLocalCrashAfterAddMatch(t *testing.T) {
 // crashChild makes matches against a local store in dir, reports, and kills
 // itself without closing anything.
 func crashChild(dir string) {
-	b, err := OpenLocalBackend(dir)
+	b, err := OpenLocalBackend(dir, nil)
 	if err != nil {
 		fmt.Println("open:", err)
 		os.Exit(2)

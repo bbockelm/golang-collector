@@ -2,14 +2,18 @@ package accountant
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/PelicanPlatform/classad/classad"
 	"github.com/PelicanPlatform/classad/collections"
+	"github.com/PelicanPlatform/classad/db"
 )
 
 // LocalOptions are the collections options the local backend opens its
@@ -38,18 +42,34 @@ const localCompactEvery = time.Minute
 // A commit is one all-or-nothing collections transaction. A durable commit
 // returns after the transaction's pages are msync'd; a nondurable one (AddMatch,
 // RemoveMatch) is flushed by the next durable commit or by Close.
+//
+// Opened with pool keys, the store seals every attribute value with AES-256-GCM
+// under a data key whose master is wrapped under each pool key
+// (db.ResolveDataKey, masterkeys.json in the directory). Record keys and
+// attribute names are not sealed.
 type LocalBackend struct {
 	mu          sync.Mutex
 	c           *collections.Collection
 	lock        *os.File
 	dir         string
 	lastCompact time.Time
+	// sealed is the case-folded set of attributes the collection seals; nil when
+	// the store is not encrypted.
+	sealed map[string]struct{}
 }
+
+// masterKeysFile is where db.ResolveDataKey keeps the master key wrapped under
+// each pool key; its presence marks an encrypted store.
+const masterKeysFile = "masterkeys.json"
 
 // OpenLocalBackend opens (or creates) the collection in dir. It holds an
 // exclusive lock on dir/LOCK until Close, so two negotiators cannot share one
 // directory.
-func OpenLocalBackend(dir string) (*LocalBackend, error) {
+//
+// With poolKeys the store is encrypted (see LocalBackend); a store created with
+// them opens only with one of them. Without poolKeys values are stored in the
+// clear, and opening a store that was created encrypted is an error.
+func OpenLocalBackend(dir string, poolKeys []db.KEK) (*LocalBackend, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, fmt.Errorf("accountant store %s: %w", dir, err)
 	}
@@ -57,12 +77,74 @@ func OpenLocalBackend(dir string) (*LocalBackend, error) {
 	if err != nil {
 		return nil, fmt.Errorf("accountant store %s: %w", dir, err)
 	}
-	c, err := collections.Open(LocalOptions(dir))
-	if err != nil {
+	fail := func(err error) (*LocalBackend, error) {
 		_ = lock.Close()
 		return nil, fmt.Errorf("accountant store %s: %w", dir, err)
 	}
-	return &LocalBackend{c: c, lock: lock, dir: dir, lastCompact: time.Now()}, nil
+	opts := LocalOptions(dir)
+	var sealed map[string]struct{}
+	if len(poolKeys) == 0 {
+		switch _, err := os.Stat(filepath.Join(dir, masterKeysFile)); {
+		case err == nil:
+			return fail(errors.New("the store is encrypted under the pool signing keys and none was given (ACCOUNTANT_DB_ENCRYPTION is False, or no key could be read)"))
+		case !errors.Is(err, fs.ErrNotExist):
+			return fail(err)
+		}
+	} else {
+		key, _, err := db.ResolveDataKey(dir, poolKeys)
+		if err != nil {
+			return fail(err)
+		}
+		opts.DataKey = key
+		opts.EncryptedAttrs = append([]string(nil), storedAttrs...)
+		sealed = make(map[string]struct{}, len(storedAttrs))
+		for _, a := range storedAttrs {
+			sealed[strings.ToLower(a)] = struct{}{}
+		}
+	}
+	c, err := collections.Open(opts)
+	if err != nil {
+		return fail(err)
+	}
+	if sealed != nil {
+		// Reseal values a store written before encryption was turned on still
+		// holds in the clear. Once done, a later open only reads its marker.
+		c.MigrateSealedAttrs(1)
+	}
+	return &LocalBackend{c: c, lock: lock, dir: dir, lastCompact: time.Now(), sealed: sealed}, nil
+}
+
+// Encrypted reports whether the store seals its values.
+func (b *LocalBackend) Encrypted() bool { return b.sealed != nil }
+
+// sealAttrsLocked adds to the sealed set every attribute of changes it does not
+// yet hold, so a value is never written in the clear because its attribute is
+// missing from storedAttrs (an attribute an import brought in, or a new one).
+func (b *LocalBackend) sealAttrsLocked(changes []Change) error {
+	if b.sealed == nil {
+		return nil
+	}
+	added := false
+	for _, ch := range changes {
+		if ch.Ad == nil {
+			continue
+		}
+		for _, name := range ch.Ad.GetAttributes() {
+			k := strings.ToLower(name)
+			if _, ok := b.sealed[k]; !ok {
+				b.sealed[k] = struct{}{}
+				added = true
+			}
+		}
+	}
+	if !added {
+		return nil
+	}
+	all := make([]string, 0, len(b.sealed))
+	for k := range b.sealed {
+		all = append(all, k)
+	}
+	return b.c.SetEncryptedAttrs(all)
 }
 
 // Load implements Backend.
@@ -86,6 +168,9 @@ func (b *LocalBackend) Commit(changes []Change, durable bool) error {
 	defer b.mu.Unlock()
 	if b.c == nil {
 		return errClosed
+	}
+	if err := b.sealAttrsLocked(changes); err != nil {
+		return fmt.Errorf("accountant store %s: sealing: %w", b.dir, err)
 	}
 	tx := b.c.Begin()
 	tx.SetAtomic(true)
