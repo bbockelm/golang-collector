@@ -3,6 +3,7 @@ package cycle
 import (
 	"context"
 	"fmt"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -317,7 +318,7 @@ func TestSignificantAttrs(t *testing.T) {
 	}
 	slot.InsertExpr("Rank", rank)
 
-	got := computeSignificantAttrs([]*classad.ClassAd{slot}, "TARGET.PreRankAttr + 1")
+	got := computeSignificantAttrs([]*classad.ClassAd{slot}, sigAttrInputs{Policy: []string{"TARGET.PreRankAttr + 1"}})
 	for _, want := range []string{"MyCustomAttr", "JobPrioAttr", "PreRankAttr", "Requirements", "Rank", "ConcurrencyLimits", "RequestCpus", "RequestMemory", "RequestDisk"} {
 		if !strings.Contains(got, want) {
 			t.Errorf("significant attrs %q missing %s", got, want)
@@ -327,5 +328,92 @@ func TestSignificantAttrs(t *testing.T) {
 		if strings.Contains(got, banned) {
 			t.Errorf("significant attrs %q contains banned %s", got, banned)
 		}
+	}
+}
+
+// TestSignificantAttrsFollowsSlotAttrs pins the compute_significant_attrs
+// reference rules (matchmaker.cpp:1652-1786 + classad _GetExternalReferences):
+// references to slot attributes are followed into their definitions, every
+// non-list slot attribute counts, and the policy expressions and job
+// constraint contribute their job references.
+func TestSignificantAttrsFollowsSlotAttrs(t *testing.T) {
+	slot := classad.New()
+	for name, text := range map[string]string{
+		"Requirements":         "START && WithinResourceLimits",
+		"START":                "TARGET.Owner == \"alice\" && ProjectName =!= undefined && MY.Requirements",
+		"WithinResourceLimits": "MY.Cpus >= TARGET.RequestGPUs",
+		"Cpus":                 "4",
+		"WantSuspend":          "TARGET.ImageSizeHint > 10",
+		"ChildRemoteOwner":     "{ TARGET.ListOnlyAttr }",
+		"PolicyHelper":         "TARGET.ViaHelper",
+		"GPUList":              "{ TARGET.ListViaRef }",
+		"UsesGPUList":          "size(GPUList) > 0",
+	} {
+		e, err := classad.ParseExpr(text)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		slot.InsertExpr(name, e)
+	}
+	got := computeSignificantAttrs([]*classad.ClassAd{slot}, sigAttrInputs{
+		Policy: []string{
+			"MY.RemoteUserPrio > TARGET.SubmitterUserPrio && TARGET.PreemptReqAttr",
+			"MemoryUsage + NotACopiedAttr + PolicyHelper",
+		},
+		JobConstraint:  "Cpus > 0 && TARGET.ConstraintAttr",
+		StartdJobAttrs: []string{"MemoryUsage"},
+	})
+	have := map[string]bool{}
+	for _, a := range strings.Split(got, ",") {
+		have[a] = true
+	}
+	for _, want := range []string{
+		"Owner", "ProjectName", // via Requirements -> START
+		"RequestGPUs",            // via Requirements -> WithinResourceLimits
+		"ImageSizeHint",          // a slot attribute Requirements does not reference
+		"PreemptReqAttr",         // PREEMPTION_REQUIREMENTS
+		"NotACopiedAttr",         // unscoped policy ref the slot does not define
+		"ViaHelper",              // policy ref followed into a slot attribute
+		"ListViaRef",             // list attribute reached through a reference
+		"Cpus", "ConstraintAttr", // job constraint: evaluated against the job alone
+	} {
+		if !have[want] {
+			t.Errorf("significant attrs %q missing %s", got, want)
+		}
+	}
+	for _, not := range []string{"ListOnlyAttr", "MemoryUsage", "SubmitterUserPrio", "START", "WithinResourceLimits"} {
+		if have[not] {
+			t.Errorf("significant attrs %q contains %s", got, not)
+		}
+	}
+}
+
+// TestSignificantAttrsParallelMatchesSerial checks that the sharded slot scan
+// returns exactly what a serial scan does, including which spelling of a
+// case-variant attribute is reported (the first one in slot order).
+func TestSignificantAttrsParallelMatchesSerial(t *testing.T) {
+	n := 8 * sigSlotsPerWorker
+	slots := make([]*classad.ClassAd, n)
+	for i := range slots {
+		ad := classad.New()
+		attr := fmt.Sprintf("JobAttr%d", i%97)
+		if i%3 == 1 {
+			attr = strings.ToUpper(attr)
+		}
+		e, err := classad.ParseExpr(fmt.Sprintf("TARGET.%s > 0 && TARGET.Common == %d", attr, i))
+		if err != nil {
+			t.Fatal(err)
+		}
+		ad.InsertExpr("Requirements", e)
+		slots[i] = ad
+	}
+	serial := newRefSet()
+	scanSlotRange(slots, serial)
+	parallel := scanSlotRefs(slots)
+	if !reflect.DeepEqual(serial.seen, parallel.seen) {
+		t.Fatalf("parallel scan differs from serial:\nserial   %v\nparallel %v", serial.seen, parallel.seen)
+	}
+	if got := serial.seen["jobattr1"]; got != "JOBATTR1" {
+		t.Errorf("spelling of jobattr1 = %q, want the first-seen JOBATTR1 (slot 1)", got)
 	}
 }
