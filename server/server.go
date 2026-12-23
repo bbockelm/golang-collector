@@ -57,13 +57,13 @@ func Register(cs *cedarserver.Server, st store.Backend, fwd *Forwarder) {
 	// that the ad was stored.
 	cs.Handle(commands.UPDATE_STARTD_AD_WITH_ACK, ackUpdateHandler(st, store.StartdAd, fwd), CommandPerm(commands.UPDATE_STARTD_AD_WITH_ACK))
 	for cmd, t := range queryCommands {
-		cs.Handle(cmd, queryHandler(st, t, cmd), CommandPerm(cmd))
+		cs.Handle(cmd, queryHandler(cs, st, t, cmd), CommandPerm(cmd))
 	}
 	// QUERY_MULTIPLE_ADS / QUERY_MULTIPLE_PVT_ADS: one query ad names several
 	// target types (TargetType is a list) with optional per-type constraints; the
 	// negotiator uses these every cycle to fetch Submitter + Machine ads at once.
-	cs.Handle(commands.QUERY_MULTIPLE_ADS, multiQueryHandler(st, commands.QUERY_MULTIPLE_ADS), CommandPerm(commands.QUERY_MULTIPLE_ADS))
-	cs.Handle(commands.QUERY_MULTIPLE_PVT_ADS, multiQueryHandler(st, commands.QUERY_MULTIPLE_PVT_ADS), CommandPerm(commands.QUERY_MULTIPLE_PVT_ADS))
+	cs.Handle(commands.QUERY_MULTIPLE_ADS, multiQueryHandler(cs, st, commands.QUERY_MULTIPLE_ADS), CommandPerm(commands.QUERY_MULTIPLE_ADS))
+	cs.Handle(commands.QUERY_MULTIPLE_PVT_ADS, multiQueryHandler(cs, st, commands.QUERY_MULTIPLE_PVT_ADS), CommandPerm(commands.QUERY_MULTIPLE_PVT_ADS))
 	for cmd, t := range invalidateCommands {
 		cs.Handle(cmd, invalidateHandler(st, t, cmd, fwd), CommandPerm(cmd))
 	}
@@ -242,9 +242,13 @@ func ackUpdateHandler(st store.Backend, t store.AdType, fwd *Forwarder) cedarser
 // streams matching ads back as PutInt32(1)+PutClassAd per ad, terminated by
 // PutInt32(0) -- the framing the collector query protocol expects.
 //
+// Private attributes are redacted from a public table's ads unless the query ad
+// sets SendPrivateAttributes and the peer is authorized for them
+// (privateAttrsFor).
+//
 // The query is traced as one collector.query span (see tracedRelay), started once
 // the query ad is read so the span covers the read of the table and the reply.
-func queryHandler(st store.Backend, t store.AdType, cmd int) cedarserver.HandlerFunc {
+func queryHandler(cs *cedarserver.Server, st store.Backend, t store.AdType, cmd int) cedarserver.HandlerFunc {
 	return func(ctx context.Context, c *cedarserver.Conn) error {
 		req := message.NewMessageFromStream(c.Stream)
 		queryAd, err := req.GetClassAd(ctx)
@@ -258,11 +262,12 @@ func queryHandler(st store.Backend, t store.AdType, cmd int) cedarserver.Handler
 			constraint = startdTableConstraint(target, location, constraint)
 		}
 
-		// Redact private (secret) attributes from every public table's response.
+		// Redact private (secret) attributes from a public table's response
+		// unless the peer asked for them and holds NEGOTIATOR or ADMINISTRATOR.
 		// The StartdPvt table is the authorized private channel (served only via
 		// QUERY_STARTD_PVT_ADS to the negotiator), so its claim ids must pass
 		// through unredacted -- serving them is the whole point of that table.
-		redact := t != store.StartdPvtAd
+		redact := t != store.StartdPvtAd && !privateAttrsFor(cs, c, queryAd)
 
 		ctx, span := startQuerySpan(ctx, cmd, queryAttrs(t, constraint, projection, limit, redact)...)
 		defer span.End()
@@ -284,13 +289,15 @@ func queryHandler(st store.Backend, t store.AdType, cmd int) cedarserver.Handler
 // matching ads from every named table as one flat sequence -- PutInt32(1)+ad per
 // ad, PutInt32(0) terminator -- the same framing as a single-type query.
 //
-// The private-attr variant is served identically: the negotiator obtains startd
-// claim capabilities through the dedicated QUERY_STARTD_PVT_ADS command, so the
-// multi-query only needs the public ads of each target table.
+// Both variants redact private attributes unless the query ad sets
+// SendPrivateAttributes and the peer is authorized for them (privateAttrsFor),
+// as the C++ negotiator's QUERY_MULTIPLE_PVT_ADS does to read the Capability in
+// each submitter ad. Startd claim ids come from the dedicated StartdPvt table,
+// which a multi-query reaches only by naming it.
 //
 // The query is traced as a collector.query span with one collector.query.table
 // child per target type read.
-func multiQueryHandler(st store.Backend, cmd int) cedarserver.HandlerFunc {
+func multiQueryHandler(cs *cedarserver.Server, st store.Backend, cmd int) cedarserver.HandlerFunc {
 	return func(ctx context.Context, c *cedarserver.Conn) error {
 		queryAd, err := message.NewMessageFromStream(c.Stream).GetClassAd(ctx)
 		if err != nil {
@@ -298,6 +305,7 @@ func multiQueryHandler(st store.Backend, cmd int) cedarserver.HandlerFunc {
 		}
 		targets, _ := queryAd.EvaluateAttrString(attrTargetType)
 		targetList := splitAttrs(targets)
+		pvt := privateAttrsFor(cs, c, queryAd)
 
 		ctx, span := startQuerySpan(ctx, cmd, trace.WithAttributes(tracing.AttrTargets.Int(len(targetList))))
 		defer span.End()
@@ -312,10 +320,7 @@ func multiQueryHandler(st store.Backend, cmd int) cedarserver.HandlerFunc {
 			if adType == store.StartdAd {
 				constraint = startdTableConstraint(target, false, constraint)
 			}
-			// Multi-queries only name public target types (the negotiator gets startd
-			// claim caps through the dedicated QUERY_STARTD_PVT_ADS command), so every
-			// response here is redacted.
-			redact := adType != store.StartdPvtAd
+			redact := adType != store.StartdPvtAd && !pvt
 			tctx, tspan := tracing.Start(ctx, spanQueryTable, trace.SpanKindInternal, queryAttrs(adType, constraint, projection, limit, redact)...)
 			err := tracedRelay(tctx, tspan, resp, st, adType, constraint, projection, limit, redact)
 			tspan.End()
@@ -643,14 +648,15 @@ func withRawTypeAttrs(exprs [][]byte, myType, targetType string) [][]byte {
 }
 
 // putAd writes ad to resp, excluding private (secret) attributes when redact is
-// set (every public-table response) and sending the full ad otherwise (the
-// authorized StartdPvt channel). It is the single materialized-ad write path for
+// set (a public-table response) and sending the full ad otherwise (the
+// StartdPvt channel, or a peer authorized for private attributes that asked for
+// them). It is the single materialized-ad write path for
 // the query handlers, so a client-facing response cannot forget to redact.
 func putAd(ctx context.Context, resp *message.Message, ad *classad.ClassAd, redact bool) error {
 	if redact {
 		return resp.PutClassAd(ctx, ad) // serialization redacts private attributes by default
 	}
-	// The authorized StartdPvt channel must send the claim ids it exists to serve.
+	// The StartdPvt channel must send the claim ids it exists to serve.
 	return resp.PutClassAdWithOptions(ctx, ad, &message.PutClassAdConfig{
 		Options: message.PutClassAdIncludePrivate,
 	})
