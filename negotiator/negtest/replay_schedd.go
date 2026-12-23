@@ -38,7 +38,17 @@ import (
 //   - REJECTED_WITH_REASON marks the request's autocluster rejected for the
 //     rest of that NEGOTIATE session (setAutoClusterRejected): later sends in
 //     the same session skip it.
-//   - END_NEGOTIATE keeps the socket for the negotiator's next NEGOTIATE.
+//   - The session ends on END_NEGOTIATE, or when the schedd answers a
+//     SEND_RESOURCE_REQUEST_LIST with NO_MORE_JOBS before any JOB_INFO in that
+//     batch, or answers SEND_JOB_INFO with NO_MORE_JOBS
+//     (sendResourceRequestList / sendJobInfo set m_negotiation_finished; the
+//     C++ negotiator's tryRetrieve documents the same rule). Either way the
+//     socket is kept for the negotiator's next NEGOTIATE.
+//   - A negotiate opcode that arrives after the schedd ended the session is
+//     read by the real schedd as the next command, after which it fails to
+//     read a NEGOTIATE header and closes the socket (negotiatorSocketHandler
+//     -> Scheduler::negotiate). The replay schedd records it as a
+//     ReplayViolation and closes the socket the same way.
 //
 // It sends WantMatchDiagnostics = 2 so neither negotiator appends a match
 // diagnostics ad to REJECTED_WITH_REASON.
@@ -54,6 +64,55 @@ type ReplaySchedd struct {
 	errs     []string
 	matches  []ReplayMatch
 	rejects  []ReplayReject
+	// violations are protocol messages the real schedd would not accept.
+	violations []ReplayViolation
+	// lastEnd records, per connection, how its last session ended.
+	lastEnd map[any]string
+}
+
+// ReplayViolation is a negotiate opcode received after the schedd had ended
+// the session.
+type ReplayViolation struct {
+	Opcode int
+	// After describes how the session had ended.
+	After string
+}
+
+// Session-end descriptions recorded in ReplayViolation.After.
+const (
+	EndByEndNegotiate     = "END_NEGOTIATE"
+	EndByNoMoreJobsList   = "NO_MORE_JOBS with no JOB_INFO in the batch"
+	EndByNoMoreJobsSingle = "NO_MORE_JOBS answering SEND_JOB_INFO"
+)
+
+// StrayEndNegotiate reports whether v is an END_NEGOTIATE sent after the schedd
+// had already ended the session by answering with NO_MORE_JOBS.
+func (v ReplayViolation) StrayEndNegotiate() bool {
+	return v.Opcode == commands.END_NEGOTIATE && (v.After == EndByNoMoreJobsList || v.After == EndByNoMoreJobsSingle)
+}
+
+func (v ReplayViolation) String() string {
+	return fmt.Sprintf("%s (%d) after %s", negotiateOpName(v.Opcode), v.Opcode, v.After)
+}
+
+// negotiateOpName names a negotiate-protocol opcode (cedar's command table
+// does not name all of them).
+func negotiateOpName(op int) string {
+	switch op {
+	case commands.END_NEGOTIATE:
+		return "END_NEGOTIATE"
+	case commands.SEND_JOB_INFO:
+		return "SEND_JOB_INFO"
+	case commands.SEND_RESOURCE_REQUEST_LIST:
+		return "SEND_RESOURCE_REQUEST_LIST"
+	case commands.PERMISSION_AND_AD:
+		return "PERMISSION_AND_AD"
+	case commands.REJECTED:
+		return "REJECTED"
+	case commands.REJECTED_WITH_REASON:
+		return "REJECTED_WITH_REASON"
+	}
+	return commands.GetCommandName(op)
 }
 
 // ReplayMatch is one PERMISSION_AND_AD the schedd received.
@@ -107,9 +166,10 @@ func StartReplaySchedd(ctx context.Context, pool *ReplayPool) (*ReplaySchedd, er
 		return nil, err
 	}
 	s := &ReplaySchedd{
-		srv:  cedarserver.New(ReplayServerSecurity()),
-		ln:   ln,
-		subs: map[string]*replaySub{},
+		srv:     cedarserver.New(ReplayServerSecurity()),
+		ln:      ln,
+		subs:    map[string]*replaySub{},
+		lastEnd: map[any]string{},
 	}
 	for _, sub := range pool.Submitters {
 		rs := &replaySub{byID: map[string]*replayGroup{}}
@@ -121,6 +181,22 @@ func StartReplaySchedd(ctx context.Context, pool *ReplayPool) (*ReplaySchedd, er
 		s.subs[sub.Name] = rs
 	}
 	s.srv.Handle(commands.NEGOTIATE, s.handle)
+	// Negotiate opcodes that arrive where the schedd expects a new command.
+	for _, op := range []int{commands.END_NEGOTIATE, commands.SEND_JOB_INFO, commands.SEND_RESOURCE_REQUEST_LIST,
+		commands.PERMISSION_AND_AD, commands.REJECTED, commands.REJECTED_WITH_REASON} {
+		op := op
+		s.srv.Handle(op, func(ctx context.Context, c *cedarserver.Conn) error {
+			s.mu.Lock()
+			after := s.lastEnd[c.Stream]
+			if after == "" {
+				after = "no open session"
+			}
+			s.violations = append(s.violations, ReplayViolation{Opcode: op, After: after})
+			s.touch()
+			s.mu.Unlock()
+			return nil // no KeepAlive: the real schedd closes the socket
+		})
+	}
 	go func() { _ = s.srv.Serve(ctx, ln) }()
 	go func() { <-ctx.Done(); _ = ln.Close() }()
 	return s, nil
@@ -162,6 +238,13 @@ func (s *ReplaySchedd) Errors() []string {
 	return append([]string(nil), s.errs...)
 }
 
+// Violations returns the protocol violations recorded so far.
+func (s *ReplaySchedd) Violations() []ReplayViolation {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]ReplayViolation(nil), s.violations...)
+}
+
 // Matches returns every match received, in arrival order.
 func (s *ReplaySchedd) Matches() []ReplayMatch {
 	s.mu.Lock()
@@ -190,6 +273,7 @@ func (s *ReplaySchedd) Outcome() *ReplayOutcome {
 	for _, r := range s.rejects {
 		o.Rejects[r.Submitter] = append(o.Rejects[r.Submitter], r.Request)
 	}
+	o.Violations = append(o.Violations, s.violations...)
 	for _, v := range o.Matches {
 		sort.Strings(v)
 	}
@@ -229,6 +313,17 @@ func (s *ReplaySchedd) handle(ctx context.Context, c *cedarserver.Conn) error {
 	sub := s.subs[owner]
 	s.mu.Unlock()
 	ended := false
+	// endSession marks the session over (the schedd will read the next message
+	// as a new command) and keeps the socket.
+	endSession := func(how string) {
+		s.mu.Lock()
+		s.active--
+		ended = true
+		s.lastEnd[c.Stream] = how
+		s.touch()
+		s.mu.Unlock()
+		c.KeepAlive()
+	}
 	defer func() {
 		s.mu.Lock()
 		if !ended {
@@ -292,17 +387,19 @@ func (s *ReplaySchedd) handle(ctx context.Context, c *cedarserver.Conn) error {
 		}
 		return out.FinishMessage(ctx)
 	}
-	sendRequests := func(n int) error {
+	// sendRequests answers a request for n requests. finished reports that it
+	// sent NO_MORE_JOBS before any JOB_INFO, which ends the session.
+	sendRequests := func(n int) (finished bool, err error) {
 		for i := 0; i < n; i++ {
 			g := nextGroup()
 			if g == nil {
-				return sendNoMoreJobs()
+				return i == 0, sendNoMoreJobs()
 			}
 			if err := sendGroup(g); err != nil {
-				return err
+				return false, err
 			}
 		}
-		return nil
+		return false, nil
 	}
 
 	for {
@@ -320,16 +417,26 @@ func (s *ReplaySchedd) handle(ctx context.Context, c *cedarserver.Conn) error {
 
 		switch op {
 		case commands.SEND_JOB_INFO:
-			if err := sendRequests(1); err != nil {
+			finished, err := sendRequests(1)
+			if err != nil {
 				return s.fail("%s: SEND_JOB_INFO: %v", owner, err)
+			}
+			if finished {
+				endSession(EndByNoMoreJobsSingle)
+				return nil
 			}
 		case commands.SEND_RESOURCE_REQUEST_LIST:
 			n, err := msg.GetInt(ctx)
 			if err != nil {
 				return s.fail("%s: reading request count: %v", owner, err)
 			}
-			if err := sendRequests(n); err != nil {
+			finished, err := sendRequests(n)
+			if err != nil {
 				return s.fail("%s: SEND_RESOURCE_REQUEST_LIST: %v", owner, err)
+			}
+			if finished {
+				endSession(EndByNoMoreJobsList)
+				return nil
 			}
 		case commands.PERMISSION_AND_AD:
 			rec, err := readMatch(ctx, msg)
@@ -378,15 +485,10 @@ func (s *ReplaySchedd) handle(ctx context.Context, c *cedarserver.Conn) error {
 			s.rejects = append(s.rejects, rej)
 			s.mu.Unlock()
 		case commands.END_NEGOTIATE:
-			s.mu.Lock()
-			s.active--
-			ended = true
-			s.touch()
-			s.mu.Unlock()
-			c.KeepAlive()
+			endSession(EndByEndNegotiate)
 			return nil
 		default:
-			return s.fail("%s: unexpected opcode %d (%s)", owner, op, commands.GetCommandName(op))
+			return s.fail("%s: unexpected opcode %d (%s)", owner, op, negotiateOpName(op))
 		}
 	}
 }
@@ -416,6 +518,9 @@ func FormatOutcome(o *ReplayOutcome) string {
 	}
 	for _, x := range o.Surplus {
 		fmt.Fprintf(&b, "  SURPLUS %s\n", x)
+	}
+	for _, v := range o.Violations {
+		fmt.Fprintf(&b, "  PROTOCOL VIOLATION %s\n", v)
 	}
 	return b.String()
 }

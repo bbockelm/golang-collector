@@ -92,7 +92,7 @@ type ReplayGenParams struct {
 	// Partitionable makes every slot a partitionable slot.
 	Partitionable bool
 	// GroupNames, if set, homes submitter i in GroupNames[i % len] (accounting
-	// name "<group>.user<i>@replay").
+	// name "<group>.user<i>@replay"; "" leaves it in no group).
 	GroupNames []string
 	// ConcurrencyLimits, if set, gives every job of template i the limit
 	// ConcurrencyLimits[i % len] ("" means no limit).
@@ -174,7 +174,9 @@ func GenerateReplayPool(p ReplayGenParams) *ReplayPool {
 		user := fmt.Sprintf("user%d@replay", i)
 		name := user
 		if len(p.GroupNames) > 0 {
-			name = p.GroupNames[i%len(p.GroupNames)] + "." + user
+			if g := p.GroupNames[i%len(p.GroupNames)]; g != "" {
+				name = g + "." + user
+			}
 		}
 		sub := ReplaySubmitter{Name: name, PrioFactor: factors[i]}
 		for _, r := range gen.Requests[genName] {
@@ -340,6 +342,9 @@ type ReplayOutcome struct {
 	// Surplus lists matches the schedd could not assign to an idle job (the
 	// negotiator delivered more matches for a request than its count).
 	Surplus []string
+	// Violations lists negotiate opcodes that arrived after the schedd had
+	// ended the session (see ReplaySchedd).
+	Violations []ReplayViolation
 }
 
 // TotalMatches is the number of matches across all submitters.
