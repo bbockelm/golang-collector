@@ -232,6 +232,56 @@ func TestNoMoreJobsMidBatch(t *testing.T) {
 	}
 }
 
+// TestBareNoMoreJobsEndsRound: a request batch answered with only NO_MORE_JOBS
+// ends the round on the schedd side, so End must not send END_NEGOTIATE (the
+// schedd would read it as a new command and drop the socket). The next round
+// then reuses the same warm socket. Covers both the batched and the legacy
+// one-at-a-time fetch, where the bare NO_MORE_JOBS follows earlier requests.
+func TestBareNoMoreJobsEndsRound(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		opts []Option
+	}{
+		{"batched", nil},
+		{"legacy", []Option{WithLegacyFetch()}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := testCtx(t)
+			one := []negtest.Group{{RepCluster: 3, RepProc: 0, AutoClusterID: 3, Members: []negtest.Job{{Cluster: 3, Proc: 0}}}}
+			// Round 0 offers nothing, round 1 one group, round 2 nothing.
+			sched, err := negtest.Start(ctx, [][]negtest.Group{nil, one, nil})
+			if err != nil {
+				t.Fatalf("Start: %v", err)
+			}
+			f := NewFactory(negtest.ClientSecurity(), tc.opts...)
+			t.Cleanup(f.CloseAll)
+
+			for round, want := range []int{0, 1, 0} {
+				s := f.Session("dan", "schedd1", sched.Addr(), nil)
+				if err := s.Begin(ctx, hdr("dan", "t")); err != nil {
+					t.Fatalf("round %d Begin: %v", round, err)
+				}
+				reqs, err := s.FetchRequests(ctx, 200)
+				if err != nil {
+					t.Fatalf("round %d FetchRequests: %v", round, err)
+				}
+				if len(reqs) != want {
+					t.Fatalf("round %d fetched %d requests, want %d", round, len(reqs), want)
+				}
+				if err := s.End(ctx); err != nil {
+					t.Fatalf("round %d End: %v", round, err)
+				}
+				if err := sched.WaitRounds(ctx, round+1); err != nil {
+					t.Fatalf("round %d did not complete: %v", round, err)
+				}
+			}
+			if got := sched.Conns(); got != 1 {
+				t.Errorf("schedd accepted %d connections, want 1 (warm reuse after a bare NO_MORE_JOBS)", got)
+			}
+		})
+	}
+}
+
 // TestLegacySendJobInfo verifies the pre-8.3.0 one-at-a-time SEND_JOB_INFO path.
 func TestLegacySendJobInfo(t *testing.T) {
 	ctx := testCtx(t)

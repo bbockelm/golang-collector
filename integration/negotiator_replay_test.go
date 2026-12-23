@@ -74,10 +74,6 @@ type replayScenario struct {
 	known map[string]string
 }
 
-// strayEndNegotiate is the one schedd-protocol divergence the "protocol" check
-// knows about; static_rrl_batches reproduces it deterministically.
-const strayEndNegotiate = "Go sends END_NEGOTIATE after the schedd ended the session with NO_MORE_JOBS"
-
 // concurrentSessions is the "sessions" check's known divergence. The Go cycle
 // prefetches by opening every listed submitter's NEGOTIATE round before it
 // negotiates any (cycle/spin.go prefetchSpin), so a schedd with several
@@ -171,14 +167,9 @@ GROUP_SORT_EXPR = ifThenElse(AccountingGroup=?="<none>",3.4e+38,ifThenElse(Group
 			knobs: noPreempt + "NEGOTIATOR_RESOURCE_REQUEST_LIST_SIZE = 4\n",
 			gen:   negtest.ReplayGenParams{Slots: 60, Submitters: 3, RRLDepth: 8, AutoClusters: 4},
 			seeds: []int64{71, 72, 73},
-			// Matches and rejections agree; the protocol check skips with
-			// strayEndNegotiate. The schedd ends the session
-			// when it answers SEND_RESOURCE_REQUEST_LIST with NO_MORE_JOBS and
-			// no JOB_INFO (schedd_negotiate.cpp sendResourceRequestList; C++
-			// ResourceRequestList::tryRetrieve sends no END_NEGOTIATE then),
-			// and Go's session.End always sends END_NEGOTIATE. A real schedd
-			// reads that as the next command, fails to read a NEGOTIATE header
-			// and closes the socket; Go's warm-socket re-dial hides it.
+			// Neither negotiator may follow that with END_NEGOTIATE (C++
+			// ResourceRequestList::tryRetrieve sends none then): a real schedd
+			// reads it as the next command and closes the socket.
 
 		},
 		{
@@ -370,16 +361,8 @@ func runReplayCompare(t *testing.T, goBin string, pool *negtest.ReplayPool, knob
 		if len(cpp.Violations) > 0 {
 			t.Errorf("C++ negotiator schedd protocol violations (harness bug?): %v", cpp.Violations)
 		}
-		stray := 0
 		for _, v := range gon.Violations {
-			if v.StrayEndNegotiate() {
-				stray++
-				continue
-			}
 			t.Errorf("Go negotiator schedd protocol violation: %v", v)
-		}
-		if stray > 0 && !t.Failed() {
-			t.Skipf("known divergence: %s (%d times)", strayEndNegotiate, stray)
 		}
 	})
 	t.Run("sessions", func(t *testing.T) {

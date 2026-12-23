@@ -99,12 +99,6 @@ const (
 	EndByNoMoreJobsSingle = "NO_MORE_JOBS answering SEND_JOB_INFO"
 )
 
-// StrayEndNegotiate reports whether v is an END_NEGOTIATE sent after the schedd
-// had already ended the session by answering with NO_MORE_JOBS.
-func (v ReplayViolation) StrayEndNegotiate() bool {
-	return v.Opcode == commands.END_NEGOTIATE && (v.After == EndByNoMoreJobsList || v.After == EndByNoMoreJobsSingle)
-}
-
 func (v ReplayViolation) String() string {
 	return fmt.Sprintf("%s (%d) after %s", negotiateOpName(v.Opcode), v.Opcode, v.After)
 }

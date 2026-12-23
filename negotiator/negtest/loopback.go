@@ -9,7 +9,9 @@
 // PERMISSION_AND_AD to the next member of the matched request group, records
 // REJECTED_WITH_REASON suffixes, and keeps the socket alive after END_NEGOTIATE
 // for warm reuse -- so the next NEGOTIATE arrives as a bare command int on the
-// still-encrypted session.
+// still-encrypted session. Like the C++ schedd (schedd_negotiate.cpp), it also
+// ends the round, keeping the socket, when it answers a request batch with
+// NO_MORE_JOBS and no JOB_INFO; the negotiator then sends no END_NEGOTIATE.
 //
 // It is deliberately not a _test.go file so Phase 5/6 cycle and daemon tests in
 // other packages can import and drive it.
@@ -238,10 +240,10 @@ func (l *LoopbackSchedd) DropWarmAfter(n int) {
 	l.mu.Unlock()
 }
 
-// WaitRounds blocks until at least n rounds have fully completed (their
-// END_NEGOTIATE processed) or ctx is done. Because matches and rejects are
-// recorded before END_NEGOTIATE on the same handler goroutine, once this
-// returns the first n RoundLogs are stable and safe to read.
+// WaitRounds blocks until at least n rounds have fully completed (END_NEGOTIATE
+// processed, or the round ended on a bare NO_MORE_JOBS) or ctx is done. Because
+// matches and rejects are recorded before the round ends on the same handler
+// goroutine, once this returns the first n RoundLogs are stable and safe to read.
 func (l *LoopbackSchedd) WaitRounds(ctx context.Context, n int) error {
 	for atomic.LoadInt64(&l.completed) < int64(n) {
 		select {
@@ -333,16 +335,29 @@ func (l *LoopbackSchedd) handle(ctx context.Context, c *cedarserver.Conn) error 
 		}
 		return out.FinishMessage(ctx)
 	}
-	sendRequests := func(n int) error {
+	// sendRequests answers one request batch. ended reports that the batch was
+	// a bare NO_MORE_JOBS, which ends the round on the schedd side.
+	sendRequests := func(n int) (ended bool, err error) {
 		for i := 0; i < n; i++ {
 			if cursor >= len(groups) {
-				return sendNoMoreJobs()
+				return i == 0, sendNoMoreJobs()
 			}
 			if err := sendGroup(groups[cursor]); err != nil {
-				return err
+				return false, err
 			}
 			cursor++
 		}
+		return false, nil
+	}
+	// finishRound publishes the round's completion so WaitRounds callers can
+	// safely read the log, then keeps the socket for the negotiator's next
+	// cycle unless asked to drop it after this many rounds (re-dial test).
+	finishRound := func() error {
+		atomic.AddInt64(&l.completed, 1)
+		if dropAfter > 0 && idx+1 >= dropAfter {
+			return nil
+		}
+		c.KeepAlive()
 		return nil
 	}
 
@@ -358,16 +373,24 @@ func (l *LoopbackSchedd) handle(ctx context.Context, c *cedarserver.Conn) error 
 
 		switch op {
 		case commands.SEND_JOB_INFO:
-			if err := sendRequests(1); err != nil {
+			ended, err := sendRequests(1)
+			if err != nil {
 				return err
+			}
+			if ended {
+				return finishRound()
 			}
 		case commands.SEND_RESOURCE_REQUEST_LIST:
 			n, err := msg.GetInt(ctx)
 			if err != nil {
 				return fmt.Errorf("loopback: reading request count: %w", err)
 			}
-			if err := sendRequests(n); err != nil {
+			ended, err := sendRequests(n)
+			if err != nil {
 				return err
+			}
+			if ended {
+				return finishRound()
 			}
 		case commands.PERMISSION_AND_AD:
 			rec, err := readMatch(ctx, msg)
@@ -406,16 +429,7 @@ func (l *LoopbackSchedd) handle(ctx context.Context, c *cedarserver.Conn) error 
 			rlog.Rejects = append(rlog.Rejects, rec)
 			l.mu.Unlock()
 		case commands.END_NEGOTIATE:
-			// All of this round's matches/rejects are now recorded; publish the
-			// completion so WaitRounds callers can safely read the log.
-			atomic.AddInt64(&l.completed, 1)
-			// Keep the socket for the negotiator's next cycle unless we've been
-			// asked to drop it after this many rounds (re-dial test).
-			if dropAfter > 0 && idx+1 >= dropAfter {
-				return nil
-			}
-			c.KeepAlive()
-			return nil
+			return finishRound()
 		default:
 			return fmt.Errorf("loopback: unexpected opcode %d (%s)", op, commands.GetCommandName(op))
 		}
