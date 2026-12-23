@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/PelicanPlatform/classad/classad"
 	ccbserver "github.com/bbockelm/golang-ccb"
 	"github.com/htcondor/cedar/ccb"
 	"github.com/htcondor/cedar/commands"
@@ -85,11 +86,13 @@ func TestEmbeddedCCB(t *testing.T) {
 	if err := col.Advertise(cctx, ad, &htcondor.AdvertiseOptions{Command: commands.UPDATE_STARTD_AD}); err != nil {
 		t.Fatalf("advertise via CCB-hosting collector: %v", err)
 	}
-	got, err := col.QueryAds(cctx, "Machine", `Name == "ccb@host"`)
-	if err != nil {
-		t.Fatalf("query via CCB-hosting collector: %v", err)
-	}
-	if len(got) != 1 {
-		t.Fatalf("query via CCB-hosting collector returned %d ads, want 1", len(got))
+	// UPDATE_STARTD_AD is not acknowledged, so the ad is queryable only once the
+	// server has stored it; poll.
+	var got []*classad.ClassAd
+	if !waitFor(5*time.Second, func() bool {
+		got, err = col.QueryAds(cctx, "Machine", `Name == "ccb@host"`)
+		return err == nil && len(got) == 1
+	}) {
+		t.Fatalf("query via CCB-hosting collector returned %d ads (err=%v), want 1", len(got), err)
 	}
 }

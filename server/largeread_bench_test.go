@@ -4,7 +4,6 @@ import (
 	"compress/gzip"
 	"context"
 	"fmt"
-	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -172,17 +171,11 @@ func startSubprocessGoCollector(tb testing.TB) (addr string, stop func()) {
 		tb.Fatal(err)
 	}
 
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		tb.Fatal(err)
-	}
-	port := l.Addr().(*net.TCPAddr).Port
-	l.Close()
-
+	addrFile := filepath.Join(logDir, ".collector_address")
 	cfg := fmt.Sprintf(`
 LOG = %[1]s
-COLLECTOR_HOST = 127.0.0.1:%[2]d
-COLLECTOR_ADDRESS_FILE = %[1]s/.collector_address
+COLLECTOR_HOST = 127.0.0.1:0
+COLLECTOR_ADDRESS_FILE = %[2]s
 USE_SHARED_PORT = FALSE
 ENABLE_IPV6 = FALSE
 SEC_DEFAULT_AUTHENTICATION = OPTIONAL
@@ -194,14 +187,14 @@ ALLOW_WRITE = *
 ALLOW_ADVERTISE_STARTD = *
 COLLECTOR_DICT_RETRAIN_INTERVAL = 0
 COLLECTOR_UPDATE_INTERVAL = 3600
-`, logDir, port)
+`, logDir, addrFile)
 	cfgPath := filepath.Join(dir, "condor_config")
 	if err := os.WriteFile(cfgPath, []byte(cfg), 0o644); err != nil {
 		tb.Fatal(err)
 	}
 
 	logf, _ := os.Create(filepath.Join(dir, "stdio"))
-	cmd := exec.Command(bin, "-listen", fmt.Sprintf("127.0.0.1:%d", port))
+	cmd := exec.Command(bin, "-listen", "127.0.0.1:0")
 	cmd.Env = append(os.Environ(), "CONDOR_CONFIG="+cfgPath)
 	cmd.Stdout = logf
 	cmd.Stderr = logf
@@ -216,7 +209,12 @@ COLLECTOR_UPDATE_INTERVAL = 3600
 		}
 	}
 
-	addr = fmt.Sprintf("127.0.0.1:%d", port)
+	addr, err := waitAddressFile(addrFile, 20*time.Second)
+	if err != nil {
+		cl, _ := os.ReadFile(filepath.Join(dir, "stdio"))
+		stop()
+		tb.Fatalf("golang-collector did not start: %v\n%s", err, tailBytes(cl, 1500))
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	cctx := htcondor.WithSecurityConfig(ctx, plaintextSec())
