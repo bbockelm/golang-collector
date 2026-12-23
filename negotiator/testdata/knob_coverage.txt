@@ -1,0 +1,49 @@
+# Knobs the C++ negotiator reads that the Go negotiator does not.
+# <knob> <gap|ignored> <reason>
+# gap: C++ behavior the Go negotiator lacks. ignored: not applicable by design.
+# TestKnobCoverage keeps this file in step with testdata/cpp_negotiator_knobs.txt.
+
+# Matchmaking decisions.
+ALLOW_PSLOT_PREEMPTION gap preempting several dynamic slots of one p-slot (pslotMultiMatch)
+FORCE_NEGOTIATOR_SLOT_WEIGHT gap SLOT_WEIGHT overrides the slot ad's own SlotWeight
+GROUP_DYNAMIC_MACH_CONSTRAINT gap obsolete name of NEGOTIATOR_SLOT_POOLSIZE_CONSTRAINT
+MATCH_WORKING_CM_SLOTS gap match slots advertised by the central manager's own startd
+NEGOTIATOR_CONSIDER_EARLY_PREEMPTION gap preempt claims still in their startup window
+NEGOTIATOR_CROSS_SLOT_PRIOS gap publish every slot's user priorities into each slot ad
+STARTD_RESOURCE_PREFIX gap slot-name prefix for NEGOTIATOR_CROSS_SLOT_PRIOS
+NEGOTIATOR_DEPTH_FIRST gap pack identical requests into one p-slot per cycle
+NEGOTIATOR_IGNORE_JOB_RANKS gap drop the job Rank from candidate ordering
+NEGOTIATOR_IGNORE_USER_PRIORITIES gap negotiate without fair share
+NEGOTIATOR_INFORM_STARTD_OF_BUNDLE_MATCH gap slot bundles (HTCONDOR-3900)
+NEGOTIATOR_MAX_TIME_PER_SCHEDD gap per-schedd time budget
+NEGOTIATOR_PRIORITY_SLOT_CONSTRAINT gap favored-submitter priority round (HTCONDOR-4088)
+NEGOTIATOR_PRIORITY_SUBMITTER_CONSTRAINT gap favored-submitter priority round (HTCONDOR-4088)
+NEGOTIATOR_SLOT_POOLSIZE_CONSTRAINT gap slots counted in the pie size
+NEGOTIATOR_TRIM_SHUTDOWN_THRESHOLD gap drop slots about to shut down
+REMOVE_SIGNIFICANT_ATTRIBUTES gap significant-attribute removal list (Go applies only the default regex)
+REMOVE_SIGNIFICANT_ATTRIBUTES_REGEX gap Go hard-codes the default ^Slot[0-9]*_
+USE_RESOURCE_REQUEST_COUNTS gap false fetches one job per request
+
+# Daemon behavior.
+COLLECTOR_HOST_FOR_NEGOTIATOR gap collector to query instead of COLLECTOR_HOST
+MAX_ACCOUNTANT_DATABASE_SIZE gap accountant log compaction threshold
+NEGOTIATOR_CLASSAD_USER_MAP_NAMES gap PRIORITY_FACTOR_AUTHORIZATION user map for SET_PRIORITYFACTOR
+NEGOTIATOR_READ_CONFIG_BEFORE_CYCLE gap reread configuration before each cycle
+NEGOTIATOR_TIMEOUT gap socket timeout for schedd and startd connections
+NEGOTIATOR_UPDATE_AFTER_CYCLE gap advertise the NegotiatorAd after every cycle
+SEC_ENABLE_MATCH_PASSWORD_AUTHENTICATION gap CLIENT authorization for submit-side match sessions
+
+# Performance and testing knobs with no Go counterpart.
+HFS_MAX_ALLOCATION_ROUNDS ignored pre-8.x alias of GROUP_QUOTA_MAX_ALLOCATION_ROUNDS
+HFS_ROUND_ROBIN_RATE ignored pre-8.x alias of GROUP_QUOTA_ROUND_ROBIN_RATE
+INSERT_NEGOTIATOR_CYCLE_TEST_DURATION ignored test-only sleep
+NEG_SLEEP ignored test-only sleep
+NEGOTIATOR_MATCHLIST_CACHING ignored C++ match-list cache; Go rescans with a sharded matcher
+NEGOTIATOR_NUM_THREADS ignored Go shards the candidate scan itself
+NEGOTIATOR_PREFETCH_REQUESTS ignored Go always prefetches resource-request lists concurrently
+NEGOTIATOR_PREFETCH_REQUESTS_MAX_TIME ignored see NEGOTIATOR_PREFETCH_REQUESTS
+NEGOTIATOR_PREFETCH_REQUESTS_TIMEOUT ignored see NEGOTIATOR_PREFETCH_REQUESTS
+NEGOTIATOR_SOCKET_CACHE_SIZE ignored Go keeps one warm session per schedd
+NEGOTIATOR_USE_NONBLOCKING_STARTD_CONTACT ignored Go startd contact is already asynchronous
+PREEMPTION_RANK_STABLE ignored C++ caching hint
+PREEMPTION_REQUIREMENTS_STABLE ignored C++ caching hint

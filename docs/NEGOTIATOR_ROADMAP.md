@@ -308,3 +308,35 @@ Smaller cycle-side C++ features, each independent:
   session cache, echoed on the NEGOTIATE ad); this closes the validation gap.
 
 **Where:** `negotiator/cycle`, `negotiator/source`, `negotiator/protocol`.
+
+## 10. C++ changes after the port
+
+Reviewed through htcondor `8eea525` (main, 2026-12-22), the commit recorded in
+`negotiator/testdata/cpp_negotiator_knobs.txt`. The nightly
+`negotiator-upstream` workflow fails once htcondor main has negotiator commits
+or knobs past it. To advance the marker, review the new commits, list here the
+ones the Go negotiator lacks, and regenerate the knob list:
+`python3 hack/cpp_negotiator_knobs.py <htcondor> <sha> > negotiator/testdata/cpp_negotiator_knobs.txt`.
+`TestKnobCoverage` then requires each knob the Go code does not read to be
+listed in `negotiator/testdata/knob_coverage.txt`.
+
+Not ported:
+- **HTCONDOR-4088** (main, unreleased): a priority round for favored submitters
+  (`NEGOTIATOR_PRIORITY_SLOT_CONSTRAINT`, `NEGOTIATOR_PRIORITY_SUBMITTER_CONSTRAINT`),
+  explicit negotiation rounds, and floor rounds sized from floor-capped limits.
+- **HTCONDOR-3900** (26.1+): slot bundles.
+- **HTCONDOR-4073** (26.0.3, 26.2.2): claimed slots with `WantMatching = false`
+  (OCU claims), and claimed p-slots with `WorkingCM` set unless
+  `MATCH_WORKING_CM_SLOTS`, are trimmed before matching
+  (`trimStartdAds_UnmatchableClaimedLogic`). Go trims neither, so with preemption
+  on it can choose them as preemption candidates.
+- **HTCONDOR-4152** (main): `hgq_negotiate_with_all_groups` divided by `maxdelta`
+  when it is 0, so a group under its quota never matched. `groupalloc.go` has the
+  same `n/maxdelta`.
+- **HTCONDOR-3764** (25.12+): the `MANAGE_*` lease commands (#8).
+
+Ported or not applicable: HTCONDOR-3904 (zeroed usage counters), HTCONDOR-3998
+(Go already clamps the priority factor and computes no absolute share),
+HTCONDOR-4136 and the HTCONDOR-3247 `returnPrioFactor` fix (Go has no match
+password session and no such reply bug), HTCONDOR-4067 (ClassAdLog fsyncs), and
+refactors and build changes.
