@@ -652,7 +652,8 @@ func (n *Negotiator) cycleLoop(ctx context.Context) {
 			n.log.Info("negotiator: negotiation cycle complete",
 				"duration", completed.Sub(started).String(),
 				"slots", stats.TotalSlots, "submitters", stats.Submitters,
-				"matches", stats.Matches, "rejections", stats.Rejections)
+				"matches", stats.Matches, "rejections", stats.Rejections,
+				"submitters_failed", stats.SubmittersFailed)
 		}
 
 		next := n.cfg.Interval - completed.Sub(started)

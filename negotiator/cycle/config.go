@@ -1,6 +1,7 @@
 package cycle
 
 import (
+	"log/slog"
 	"time"
 
 	"github.com/bbockelm/golang-collector/negotiator/accountant"
@@ -15,6 +16,10 @@ import (
 // Zero values mean "HTCondor default" for the numeric knobs; DefaultConfig
 // returns a fully-populated Config.
 type Config struct {
+	// Logger receives operational messages, such as a submitter the cycle
+	// gives up on (default slog.Default()).
+	Logger *slog.Logger
+
 	// RequestListSize is NEGOTIATOR_RESOURCE_REQUEST_LIST_SIZE (default 200):
 	// how many resource requests to ask a schedd for per fetch.
 	RequestListSize int
@@ -151,6 +156,9 @@ func DefaultConfig() Config {
 
 // withDefaults fills zero-valued knobs with their defaults.
 func (c Config) withDefaults() Config {
+	if c.Logger == nil {
+		c.Logger = slog.Default()
+	}
 	if c.RequestListSize <= 0 {
 		c.RequestListSize = 200
 	}

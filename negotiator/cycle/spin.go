@@ -197,6 +197,7 @@ func (c *Cycle) spinRound(ctx context.Context, st *runState, ri roundInfo, submi
 				next = append(next, sub)
 			case mmError:
 				st.stats.SubmittersFailed++
+				c.logFailed(sub)
 				// removed from the list (:2795-2827)
 			case mmDone:
 				// removed from the list (:2795-2827)
@@ -759,4 +760,17 @@ func (c *Cycle) negotiatingGroupName(ri roundInfo) string {
 		return ri.name
 	}
 	return accountant.RootGroupName
+}
+
+// logFailed reports a submitter the cycle drops after its session with the
+// schedd failed, as the C++ negotiator does ("Error: Ignoring submitter for
+// this cycle", Matchmaker::negotiateWithGroup in matchmaker.cpp). A schedd that
+// refuses the negotiator shows up here and nowhere else.
+func (c *Cycle) logFailed(sub *subState) {
+	msg := "no error recorded"
+	if err := sub.err(); err != nil {
+		msg = err.Error()
+	}
+	c.cfg.Logger.Warn("negotiator: negotiation with a submitter failed; ignoring it for this cycle",
+		"submitter", sub.name, "schedd", sub.scheddName, "addr", sub.scheddAddr, "err", msg)
 }
