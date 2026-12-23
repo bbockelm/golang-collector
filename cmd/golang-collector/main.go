@@ -46,6 +46,8 @@ import (
 	"github.com/bbockelm/golang-collector/negotiator/source"
 	"github.com/bbockelm/golang-collector/server"
 	"github.com/bbockelm/golang-collector/store"
+	"github.com/bbockelm/golang-collector/tracing"
+	"github.com/bbockelm/golang-collector/tracing/cedarhook"
 )
 
 // version is stamped at build time via `-ldflags "-X main.version=..."` (see the
@@ -442,6 +444,11 @@ func maybeStartEmbeddedNegotiator(ctx context.Context, d *daemon.Daemon, cfg *co
 		return fmt.Errorf("embedded negotiator: schedd security config: %w", err)
 	}
 	sessionSec.Encryption = security.SecurityRequired
+	// With tracing on, each NEGOTIATE handshake carries its round's span, which a
+	// Go schedd joins and a C++ schedd ignores.
+	if tracing.Enabled() {
+		sessionSec.TraceContext = cedarhook.OutgoingTraceContext
+	}
 
 	cycleCfg := cycle.ConfigFromKnobs(cfg.Get)
 	sf := protocol.NewFactory(sessionSec, protocol.WithNegotiatorName(cycleCfg.NegotiatorName))
