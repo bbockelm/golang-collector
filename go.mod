@@ -3,10 +3,10 @@ module github.com/bbockelm/golang-collector
 go 1.26.3
 
 require (
-	github.com/PelicanPlatform/classad v0.55.0
-	github.com/PelicanPlatform/classad/collections v0.55.0
-	github.com/PelicanPlatform/classad/db v0.55.0
-	github.com/PelicanPlatform/classad/dbrpc v0.55.0
+	github.com/PelicanPlatform/classad v0.57.1
+	github.com/PelicanPlatform/classad/collections v0.57.1
+	github.com/PelicanPlatform/classad/db v0.57.1
+	github.com/PelicanPlatform/classad/dbrpc v0.57.1
 	github.com/bbockelm/golang-ccb v0.9.1
 	github.com/htcondor/cedar v0.7.30
 	github.com/htcondor/golang-htcondor v0.38.0
