@@ -358,6 +358,23 @@ go test -run TestGoCollectorAsView ./integration/    # the CONDOR_VIEW round tri
 CI runs the suite through `gotestsum`; the root-gated privilege-drop test runs in a
 separate `test-root` job (installing HTCondor provides the `condor` account).
 
+### Fleet CM rehearsal
+
+```sh
+test/fleet/run.sh go    # htc-collector with its embedded negotiator
+test/fleet/run.sh cpp   # htc-collector with condor_negotiator
+```
+
+Runs an htc-fleet central manager in Docker on the
+official `htcondor/cm`, `htcondor/submit` and `htcondor/execute` images, with
+`htc-collector` built from the checkout and installed by its `-install` flag as
+a Kubernetes init container would. An access point of another pool flocks to
+it with a token for `ADVERTISE_SCHEDD` and `READ` only, and a machine behind NAT
+is claimed through the collector's CCB. The `Fleet CM rehearsal` workflow runs
+both. [docs/FLEET_CM_REHEARSAL.md](docs/FLEET_CM_REHEARSAL.md) describes what it
+checks, how it is put together, and the configuration that moves a central
+manager to the embedded negotiator.
+
 ## Repository layout
 
 ```
@@ -369,6 +386,7 @@ store/                  ad store backed by the classad collections engine
 negotiator/             matchmaking engine (also embeddable via NEGOTIATOR_EMBEDDED)
 metrics/                Prometheus exporter
 integration/            live tests under condor_master (condor-view, privilege drop)
+test/fleet/             the fleet CM rehearsal (docker compose)
 docs/                   negotiator design, roadmap, and C++ differences
 ```
 
