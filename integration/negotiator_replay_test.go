@@ -378,7 +378,8 @@ type replaySide struct {
 // It reports harness failures via the returned error (it runs on a goroutine,
 // so it must not call t.Fatal).
 func runReplaySide(t *testing.T, kind, goBin string, pool *negtest.ReplayPool, knobs string) (*negtest.ReplayOutcome, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	testDeadline, hasDeadline := t.Deadline()
+	ctx, cancel := context.WithDeadline(context.Background(), sideDeadline(testDeadline, hasDeadline, time.Now()))
 	defer cancel()
 
 	dir, err := os.MkdirTemp("", "replay-"+kind+"-")
@@ -455,14 +456,15 @@ func runReplaySide(t *testing.T, kind, goBin string, pool *negtest.ReplayPool, k
 
 	// 3. The negotiator: its first cycle starts as soon as it is up.
 	var stopNeg func()
+	var negExited <-chan struct{}
 	if kind == "go" {
-		stopNeg, _, err = s.startDaemon(goBin, "negotiator", "-listen", "127.0.0.1:0")
+		stopNeg, negExited, err = s.startDaemon(goBin, "negotiator", "-listen", "127.0.0.1:0")
 	} else {
 		neg, lerr := exec.LookPath("condor_negotiator")
 		if lerr != nil {
 			return nil, lerr
 		}
-		stopNeg, _, err = s.startDaemon(neg, "negotiator", "-f")
+		stopNeg, negExited, err = s.startDaemon(neg, "negotiator", "-f")
 	}
 	if err != nil {
 		return nil, err
@@ -475,7 +477,7 @@ func runReplaySide(t *testing.T, kind, goBin string, pool *negtest.ReplayPool, k
 		done = "negotiation cycle complete"
 		failed = "negotiation cycle failed"
 	}
-	if err := waitLogLine(ctx, s.negLog, done, failed); err != nil {
+	if err := waitLogLine(ctx, s.negLog, done, failed, negExited); err != nil {
 		return nil, fmt.Errorf("[%s] negotiation cycle: %w (logs in %s)", kind, err, dir)
 	}
 	if err := schedd.WaitQuiet(ctx, 300*time.Millisecond); err != nil {
@@ -606,9 +608,29 @@ func (s *replaySide) waitAdCount(ctx context.Context, typeFlag string, want int)
 	}
 }
 
-// waitLogLine polls a log file until it contains want (success) or failNeedle
-// (if non-empty; failure).
-func waitLogLine(ctx context.Context, path, want, failNeedle string) error {
+// replaySideTimeout bounds one side of a replay. A test deadline closer than
+// that, less replayStopMargin for stopping the side's daemons, bounds it
+// instead, so that the daemons are stopped before the test binary panics.
+const (
+	replaySideTimeout = 90 * time.Second
+	replayStopMargin  = 20 * time.Second
+)
+
+// sideDeadline is when a side that starts at now must give up, given the
+// test's deadline if it has one.
+func sideDeadline(testDeadline time.Time, hasDeadline bool, now time.Time) time.Time {
+	d := now.Add(replaySideTimeout)
+	if hasDeadline && testDeadline.Add(-replayStopMargin).Before(d) {
+		d = testDeadline.Add(-replayStopMargin)
+	}
+	return d
+}
+
+// waitLogLine polls a log file until it contains want (success), failNeedle
+// (if non-empty; failure), or exited is closed (the daemon writing it is gone;
+// failure). A nil exited is never closed.
+func waitLogLine(ctx context.Context, path, want, failNeedle string, exited <-chan struct{}) error {
+	gone := false
 	for {
 		data, _ := os.ReadFile(path)
 		if strings.Contains(string(data), want) {
@@ -617,9 +639,15 @@ func waitLogLine(ctx context.Context, path, want, failNeedle string) error {
 		if failNeedle != "" && strings.Contains(string(data), failNeedle) {
 			return fmt.Errorf("log reports %q", failNeedle)
 		}
+		if gone {
+			return fmt.Errorf("the daemon exited without %q in %s", want, path)
+		}
 		select {
 		case <-ctx.Done():
 			return fmt.Errorf("no %q in %s: %w", want, path, ctx.Err())
+		case <-exited:
+			// Read the log once more: it may have written want and then exited.
+			gone, exited = true, nil
 		case <-time.After(100 * time.Millisecond):
 		}
 	}
