@@ -19,8 +19,8 @@ type KnobGetter func(key string) (string, bool)
 // DEFAULT_PRIO_FACTOR, NICE_USER_PRIO_FACTOR, REMOTE_PRIO_FACTOR,
 // ACCOUNTANT_LOCAL_DOMAIN, NEGOTIATOR_USE_SLOT_WEIGHTS,
 // NEGOTIATOR_DISCOUNT_SUSPENDED_RESOURCES, and the GROUP_PRIO_FACTOR_<group>
-// hook. LogFile (ACCOUNTANT_DATABASE_FILE) is left to the caller: its default
-// involves $(SPOOL) and a deliberate Go-native filename (see the mains).
+// hook. The store and the imports (ACCOUNTANT_STORE and friends) are left to
+// the caller: see internal/acctstore.
 func ConfigFromKnobs(get KnobGetter) Config {
 	cfg := DefaultConfig()
 	if v, ok := knobFloat(get, "PRIORITY_HALFLIFE"); ok && v > 0 {

@@ -10,6 +10,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"log/slog"
@@ -28,6 +29,7 @@ import (
 	"github.com/htcondor/golang-htcondor/daemon"
 	"github.com/htcondor/golang-htcondor/logging"
 
+	"github.com/bbockelm/golang-collector/internal/acctstore"
 	"github.com/bbockelm/golang-collector/negotiator"
 	"github.com/bbockelm/golang-collector/negotiator/accountant"
 	"github.com/bbockelm/golang-collector/negotiator/cycle"
@@ -55,7 +57,7 @@ func run() error {
 	// our launch. -local-name additionally scopes config lookups.
 	localName := flag.String("local-name", "", "HTCondor subsystem local-name; passed by condor_master")
 	_ = flag.String("sock", "", "HTCondor shared-port endpoint name; accepted for compatibility (fd inherited via CONDOR_INHERIT)")
-	importLog := flag.String("import", "", "path to a C++ negotiator Accountantnew.log to import ONCE into the native accountant store (overrides ACCOUNTANT_IMPORT_LOG); imported only when the native store has no existing Customer records")
+	importLog := flag.String("import", "", "path to a C++ negotiator Accountantnew.log to import ONCE into the accountant store (overrides ACCOUNTANT_IMPORT_LOG); imported only when the store has no Customer records")
 	flag.Parse()
 
 	if *showVersion {
@@ -144,37 +146,34 @@ func run() error {
 	// pools that don't use the feature.
 	adSrc := source.NewReevalSource(src, configString(cfg, "STARTD_AD_REEVAL_EXPR"))
 
-	// Accountant state: ACCOUNTANT_DATABASE_FILE, defaulting to
-	// $(SPOOL)/GoAccountant.log — the Go-native transaction-log format, NOT
-	// the C++ Accountantnew.log ClassAdLog (importer deferred; design doc
-	// 3.4). Point the knob at a fresh path when migrating from C++.
-	acctCfg := accountant.ConfigFromKnobs(cfg.Get)
-	acctCfg.LogFile = accountantLogFile(cfg)
-	// One-shot C++ Accountantnew.log import: the -import flag, else the
-	// ACCOUNTANT_IMPORT_LOG knob. The accountant applies it only when its native
-	// store has no existing Customer records (idempotent across restarts), so a
-	// pool can migrate its accumulated priority/usage in place from a running
-	// C++ negotiator without resetting fair-share history.
-	if v := strings.TrimSpace(*importLog); v != "" {
-		acctCfg.ImportFrom = v
-	} else {
-		acctCfg.ImportFrom = configString(cfg, "ACCOUNTANT_IMPORT_LOG")
-	}
-	if acctCfg.ImportFrom != "" {
-		log.Info(logging.DestinationGeneral, "accountant one-shot C++ log import configured (applied once, only when the native store has no Customer records)",
-			"import_from", acctCfg.ImportFrom, "native_store", acctCfg.LogFile)
-	}
-	acct, err := accountant.New(acctCfg)
+	// Accountant state: ACCOUNTANT_STORE (embedded collection under
+	// ACCOUNTANT_DB_PATH, or a table in an HTCondorDB), with one-shot imports of
+	// an earlier Go negotiator's ACCOUNTANT_DATABASE_FILE and of a C++
+	// Accountantnew.log (the -import flag, else ACCOUNTANT_IMPORT_LOG). Both
+	// imports apply only while the store has no Customer records.
+	acctStore, err := acctstore.Open(cfg, d.Slog())
 	if err != nil {
 		return err
 	}
-	defer func() { _ = acct.Close() }()
+	acctCfg := accountant.ConfigFromKnobs(cfg.Get)
+	acctStore.Apply(&acctCfg)
+	acctCfg.Logger = d.Slog()
+	if v := strings.TrimSpace(*importLog); v != "" {
+		acctCfg.ImportFrom = v
+	}
+	if acctCfg.ImportFrom != "" {
+		log.Info(logging.DestinationGeneral, "accountant one-shot C++ log import configured (applied once, only when the store has no Customer records)",
+			"import_from", acctCfg.ImportFrom, "store", acctStore.Where)
+	}
 
 	// Client security for the NEGOTIATE sessions toward schedds. Encryption is
 	// REQUIRED: the claim ids in PERMISSION_AND_AD are secrets the C++ schedd
 	// reads with get_secret, which is a plain string on an encrypted channel.
 	sessionSec, err := htcondor.GetSecurityConfig(d.Config(), commands.NEGOTIATE, "CLIENT")
 	if err != nil {
+		if acctCfg.Backend != nil {
+			_ = acctCfg.Backend.Close()
+		}
 		return fmt.Errorf("building schedd client security config: %w", err)
 	}
 	sessionSec.Encryption = security.SecurityRequired
@@ -188,59 +187,107 @@ func run() error {
 		protocol.WithNegotiatorName(cycleCfg.NegotiatorName), protocol.WithLogger(d.Slog()))
 	sf := protocol.NewFactory(sessionSec, sfOpts...)
 	defer sf.CloseAll()
-	cyc, err := cycle.New(src, acct, sf, cycleCfg)
-	if err != nil {
-		return err
-	}
 
-	negCfg := negotiator.Config{
-		Source:         adSrc,
-		Accountant:     acct,
-		Cycle:          cyc,
-		NegotiatorName: cycleCfg.NegotiatorName,
-		AdvertisedAddr: negotiatorAddr(d, ln),
-		Authorizer:     az.Authorize,
-		Logger:         d.Slog(),
-	}
-	negCfg.ApplyKnobs(cfg.Get)
-	neg, err := negotiator.New(negCfg)
-	if err != nil {
-		return err
-	}
-	neg.RegisterOn(srv)
-
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	// The negotiation-cycle timer (first cycle immediately) and the
-	// NegotiatorAd publisher.
-	defer neg.StartBackground(ctx)()
-
-	// NEGOTIATOR_WAKE_ON_NEW_SUBMITTER: start a cycle early when a submitter
-	// newly has idle jobs, as a schedd's RESCHEDULE would (flocking schedds
-	// send none to a negotiator that does not authorize them at DAEMON). It
-	// needs the collector's WatchAds command, which htc-collector serves; a
-	// C++ collector does not (it logs each attempt as an UNREGISTERED
-	// COMMAND), so the watcher logs that once and retries at most every 15
-	// minutes.
-	if cfg.GetBool("NEGOTIATOR_WAKE_ON_NEW_SUBMITTER", true) {
-		dw, err := source.NewDemandWatcher(src.SubmitterWatch(), source.DemandConfig{
-			SubmitterConstraint: configString(cfg, "NEGOTIATOR_SUBMITTER_CONSTRAINT"),
-			Wake:                neg.Wake,
-			MaxBackoff:          15 * time.Minute,
-			Logger:              d.Slog(),
-		})
+	// startNegotiation wires the cycle and the negotiator around a loaded
+	// accountant, registers the userprio and RESCHEDULE commands, and starts the
+	// cycle timer. It returns the function that stops them.
+	startNegotiation := func(ctx context.Context, acct *accountant.Accountant) (func(), error) {
+		cyc, err := cycle.New(src, acct, sf, cycleCfg)
 		if err != nil {
+			return nil, err
+		}
+		negCfg := negotiator.Config{
+			Source:         adSrc,
+			Accountant:     acct,
+			Cycle:          cyc,
+			NegotiatorName: cycleCfg.NegotiatorName,
+			AdvertisedAddr: negotiatorAddr(d, ln),
+			Authorizer:     az.Authorize,
+			Logger:         d.Slog(),
+		}
+		negCfg.ApplyKnobs(cfg.Get)
+		neg, err := negotiator.New(negCfg)
+		if err != nil {
+			return nil, err
+		}
+		neg.RegisterOn(srv)
+
+		// The negotiation-cycle timer (first cycle immediately) and the
+		// NegotiatorAd publisher.
+		stop := neg.StartBackground(ctx)
+
+		// NEGOTIATOR_WAKE_ON_NEW_SUBMITTER: start a cycle early when a submitter
+		// newly has idle jobs, as a schedd's RESCHEDULE would (flocking schedds
+		// send none to a negotiator that does not authorize them at DAEMON). It
+		// needs the collector's WatchAds command, which htc-collector serves; a
+		// C++ collector does not (it logs each attempt as an UNREGISTERED
+		// COMMAND), so the watcher logs that once and retries at most every 15
+		// minutes.
+		if cfg.GetBool("NEGOTIATOR_WAKE_ON_NEW_SUBMITTER", true) {
+			dw, err := source.NewDemandWatcher(src.SubmitterWatch(), source.DemandConfig{
+				SubmitterConstraint: configString(cfg, "NEGOTIATOR_SUBMITTER_CONSTRAINT"),
+				Wake:                neg.Wake,
+				MaxBackoff:          15 * time.Minute,
+				Logger:              d.Slog(),
+			})
+			if err != nil {
+				stop()
+				return nil, err
+			}
+			go dw.Run(ctx)
+		}
+		return stop, nil
+	}
+
+	ctx, cancel := context.WithCancelCause(context.Background())
+	defer cancel(nil)
+
+	// An embedded store opens here, so a damaged one stops the daemon. A
+	// database store loads in the background, retrying until the table loads:
+	// the daemon serves its DC_* commands meanwhile, and negotiation (and the
+	// userprio commands) start once the accountant has its state.
+	var acct *accountant.Accountant
+	if !acctStore.Remote() {
+		if acct, err = accountant.New(acctCfg); err != nil {
 			return err
 		}
-		go dw.Run(ctx)
 	}
+	negDone := make(chan struct{})
+	go func() {
+		defer close(negDone)
+		a := acct
+		if a == nil {
+			var err error
+			if a, err = accountant.NewContext(ctx, acctCfg); err != nil {
+				if ctx.Err() == nil {
+					cancel(err)
+				}
+				return
+			}
+		}
+		defer func() { _ = a.Close() }()
+		stop, err := startNegotiation(ctx, a)
+		if err != nil {
+			cancel(err)
+			return
+		}
+		<-ctx.Done()
+		stop()
+	}()
+	defer func() {
+		cancel(nil)
+		<-negDone
+	}()
 
 	log.Info(logging.DestinationGeneral, "golang-negotiator starting",
 		"listen", ln.Addr().String(), "collector", collectorHost,
-		"accountant_db", acctCfg.LogFile, "under_master", d.UnderMaster())
+		"accountant_store", acctStore.Kind, "accountant_at", acctStore.Where, "under_master", d.UnderMaster())
 
-	return d.Serve(ctx, ln, az.Serve(srv, d.Slog()))
+	err = d.Serve(ctx, ln, az.Serve(srv, d.Slog()))
+	if cause := context.Cause(ctx); cause != nil && !errors.Is(cause, context.Canceled) {
+		return cause
+	}
+	return err
 }
 
 // newCommandServer builds the command server for the negotiator's own socket
@@ -301,22 +348,6 @@ func writeAddressFile(d *daemon.Daemon, cfg *config.Config, ln net.Listener) str
 		return ""
 	}
 	return path
-}
-
-// accountantLogFile resolves the accountant state file: ACCOUNTANT_DATABASE_FILE
-// if the configuration sets it, else $(SPOOL)/GoAccountant.log, else "" (memory-only, with a warning).
-func accountantLogFile(cfg *config.Config) string {
-	// HTCondor's param table defaults ACCOUNTANT_DATABASE_FILE to
-	// $(SPOOL)/Accountantnew.log, the C++ negotiator's file, so only a value the
-	// configuration sets counts.
-	if v, ok := cfg.Get("ACCOUNTANT_DATABASE_FILE"); ok && strings.TrimSpace(v) != "" && !cfg.IsDefault("ACCOUNTANT_DATABASE_FILE") {
-		return strings.TrimSpace(v)
-	}
-	if spool, ok := cfg.Get("SPOOL"); ok && strings.TrimSpace(spool) != "" {
-		return filepath.Join(strings.TrimSpace(spool), "GoAccountant.log")
-	}
-	slog.Warn("no ACCOUNTANT_DATABASE_FILE or SPOOL configured; accountant state is memory-only")
-	return ""
 }
 
 // firstConfigured returns the first non-empty knob among keys, trimmed.

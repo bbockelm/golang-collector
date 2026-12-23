@@ -4,7 +4,6 @@ import (
 	"bufio"
 	"fmt"
 	"os"
-	"sort"
 	"strconv"
 	"strings"
 )
@@ -15,10 +14,9 @@ import (
 // running C++ pool's accumulated priority/usage in place, instead of resetting
 // everyone's fair-share history (roadmap #4, NEGOTIATOR_CPP_DIFFERENCES.md §3).
 //
-// It is a pure adapter because the native Store already uses the C++ key and
-// attribute SHAPES (namespaces "Accountant."/"Customer.<name>"/"Resource.<key>",
-// verbatim attr names from Accountant.cpp:42-67); only the on-disk encoding
-// differs.
+// It is a pure adapter because the native Store uses the C++ keys
+// ("Accountant."/"Customer.<name>"/"Resource.<key>") and verbatim attr names
+// from Accountant.cpp:42-67; only the on-disk encoding differs.
 //
 // ON-DISK FORMAT (src/condor_utils/classad_log.cpp, log.cpp). The journal is a
 // line-oriented transaction log. Each record is one '\n'-terminated line whose
@@ -361,47 +359,14 @@ func splitCppKey(full string) (table, string, bool) {
 	return 0, "", false
 }
 
-// loadCppAccountantLog parses a C++ Accountantnew.log and writes its final
-// committed state into this Store through the normal set* path, so the imported
-// values are also appended to the native transaction log (making the import
-// durable and idempotent across restarts). It returns the number of records
-// loaded. Intended to run against a freshly opened, empty Store.
+// loadCppAccountantLog parses a C++ Accountantnew.log and copies its final
+// committed state into this Store as dirty records, which the accountant's next
+// commit persists. It returns the number of records loaded. Intended to run
+// against an empty Store.
 func (s *Store) loadCppAccountantLog(path string) (int, error) {
 	ads, err := ImportAccountantLog(path)
 	if err != nil {
 		return 0, err
 	}
-	// Load in deterministic key order for a stable native log.
-	keys := make([]string, 0, len(ads))
-	for k := range ads {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-
-	n := 0
-	for _, full := range keys {
-		tbl, key, ok := splitCppKey(full)
-		if !ok {
-			continue
-		}
-		ad := ads[full]
-		s.ensure(tbl, key) // materialize even an attribute-less ad
-		attrs := make([]string, 0, len(ad.Attrs))
-		for a := range ad.Attrs {
-			attrs = append(attrs, a)
-		}
-		sort.Strings(attrs)
-		for _, attr := range attrs {
-			switch v := ad.Attrs[attr].(type) {
-			case int64:
-				s.setInt(tbl, key, attr, v)
-			case float64:
-				s.setFloat(tbl, key, attr, v)
-			case string:
-				s.setString(tbl, key, attr, v)
-			}
-		}
-		n++
-	}
-	return n, nil
+	return s.loadImported(ads), nil
 }

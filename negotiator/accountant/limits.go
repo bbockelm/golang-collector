@@ -59,7 +59,7 @@ var _ LimitStore = (*Accountant)(nil)
 // limit, or 0 when the limit is unknown (Accountant.cpp:1976).
 func (a *Accountant) GetLimit(name string) float64 {
 	a.mu.Lock()
-	defer a.mu.Unlock()
+	defer a.unlock()
 	return a.getLimitLocked(name)
 }
 

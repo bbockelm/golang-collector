@@ -124,7 +124,7 @@ func TestImportAccountantLog_Parse(t *testing.T) {
 func TestImportAccountantLog_RoundTripThroughStore(t *testing.T) {
 	path := writeFixture(t, fixtureLog)
 	cfg := DefaultConfig()
-	cfg.ImportFrom = path // LogFile "" -> memory-only native store
+	cfg.ImportFrom = path // no Backend: memory-only store
 	a, err := New(cfg)
 	if err != nil {
 		t.Fatalf("New: %v", err)
@@ -147,11 +147,11 @@ func TestImportAccountantLog_RoundTripThroughStore(t *testing.T) {
 
 func TestImportAccountantLog_IdempotencyGuard(t *testing.T) {
 	src := writeFixture(t, fixtureLog)
-	dbPath := filepath.Join(t.TempDir(), "GoAccountant.log")
+	dir := filepath.Join(t.TempDir(), "accountant")
 
-	// First run: imports into a fresh, file-backed native store.
+	// First run: imports into a fresh local store.
 	cfg := DefaultConfig()
-	cfg.LogFile = dbPath
+	cfg.Backend = openLocal(t, dir)
 	cfg.ImportFrom = src
 	a1, err := New(cfg)
 	if err != nil {
@@ -162,20 +162,35 @@ func TestImportAccountantLog_IdempotencyGuard(t *testing.T) {
 		t.Fatalf("Close: %v", err)
 	}
 
-	// Remove the source log. A second run whose native store is already
-	// populated must SKIP the import (idempotency guard on count(Customer)==0),
-	// so the missing source is never touched and startup still succeeds with the
-	// previously imported state intact.
+	// Remove the source log. A second run whose store is already populated must
+	// SKIP the import (idempotency guard on count(Customer)==0), so the missing
+	// source is never touched and startup still succeeds with the previously
+	// imported state intact.
 	if err := os.Remove(src); err != nil {
 		t.Fatalf("remove source: %v", err)
 	}
+	cfg.Backend = openLocal(t, dir)
 	a2, err := New(cfg)
 	if err != nil {
 		t.Fatalf("second New should skip import and succeed, got: %v", err)
 	}
-	t.Cleanup(func() { a2.Close() })
 	almost(t, "run2 GetPriority(bob) persisted", a2.GetPriority("bob@dom"), 3.0*1000.0)
 	almost(t, "run2 GetPriority(alice) persisted", a2.GetPriority("alice@dom"), 10.0*1000.0)
+	a2.SetPriority("bob@dom", 7)
+	if err := a2.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// A store with Customer records never takes an import, even of a log that
+	// exists: bob keeps the priority set after the first import.
+	cfg.ImportFrom = writeFixture(t, fixtureLog)
+	cfg.Backend = openLocal(t, dir)
+	a3, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { a3.Close() })
+	almost(t, "run3 GetPriority(bob) not re-imported", a3.GetPriority("bob@dom"), 7.0*1000.0)
 }
 
 func TestImportAccountantLog_TruncatedTail(t *testing.T) {

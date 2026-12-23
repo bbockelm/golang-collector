@@ -23,10 +23,8 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/PelicanPlatform/classad/dbrpc"
 	ccbserver "github.com/bbockelm/golang-ccb"
 	"github.com/htcondor/cedar/ccb"
-	cedarclient "github.com/htcondor/cedar/client"
 	"github.com/htcondor/cedar/commands"
 	"github.com/htcondor/cedar/security"
 	cedarserver "github.com/htcondor/cedar/server"
@@ -38,6 +36,8 @@ import (
 	"github.com/htcondor/golang-htcondor/logging"
 
 	collector "github.com/bbockelm/golang-collector"
+	"github.com/bbockelm/golang-collector/internal/acctstore"
+	"github.com/bbockelm/golang-collector/internal/htcdb"
 	"github.com/bbockelm/golang-collector/metrics"
 	"github.com/bbockelm/golang-collector/negotiator"
 	"github.com/bbockelm/golang-collector/negotiator/accountant"
@@ -187,9 +187,11 @@ func run() error {
 	// Optional embedded negotiator (NEGOTIATOR_EMBEDDED), reading this
 	// collector's ad store directly and serving the userprio/RESCHEDULE
 	// protocol on the same command socket.
-	if err := maybeStartEmbeddedNegotiator(ctx, d, cfg, srv, st, collectorAddr(d, ln), az.Authorize); err != nil {
+	stopNegotiator, err := maybeStartEmbeddedNegotiator(ctx, d, cfg, srv, st, collectorAddr(d, ln), az.Authorize)
+	if err != nil {
 		return err
 	}
+	defer stopNegotiator()
 
 	// Debugging aids for chasing stalls (see docs). The slow-op threshold controls the
 	// "slow update/flush" WARNs; SIGUSR1 dumps every goroutine's stack to the log
@@ -404,16 +406,19 @@ func maybeStartEmbeddedCCB(ctx context.Context, d *daemon.Daemon, cfg *config.Co
 // NegotiatorAd publisher in the background. pubAddr is the collector's
 // reachable address, advertised as the negotiator's own.
 //
-// The accountant state lives in ACCOUNTANT_DATABASE_FILE, defaulting to
-// $(SPOOL)/GoAccountant.log — the Go-native transaction-log format, NOT the
-// C++ Accountantnew.log ClassAdLog (whose importer is deferred; design doc
-// 3.4). Point the knob at a fresh path when migrating from a C++ negotiator.
+// The accountant's state lives where ACCOUNTANT_STORE says (see
+// internal/acctstore). An embedded store opens before this returns, so a
+// damaged one stops the collector. A database store loads in the background,
+// retrying until its table loads; the collector serves meanwhile, and the
+// negotiator's commands and cycles start once the accountant has its state.
 //
 // authorize is the collector's ALLOW_/DENY_ policy, which srv already applies
 // to every command it dispatches; the negotiator's handlers check it too.
-func maybeStartEmbeddedNegotiator(ctx context.Context, d *daemon.Daemon, cfg *config.Config, srv *cedarserver.Server, st store.Backend, pubAddr string, authorize func(perm, peerAddr, user string) bool) error {
+//
+// The returned function stops the negotiator and closes its accountant.
+func maybeStartEmbeddedNegotiator(ctx context.Context, d *daemon.Daemon, cfg *config.Config, srv *cedarserver.Server, st store.Backend, pubAddr string, authorize func(perm, peerAddr, user string) bool) (func(), error) {
 	if !configBool(cfg, "NEGOTIATOR_EMBEDDED", false) {
-		return nil
+		return func() {}, nil
 	}
 
 	src, err := source.NewEmbedded(st, source.Config{
@@ -423,25 +428,18 @@ func maybeStartEmbeddedNegotiator(ctx context.Context, d *daemon.Daemon, cfg *co
 		Logger:              d.Slog(),
 	})
 	if err != nil {
-		return fmt.Errorf("embedded negotiator: %w", err)
+		return nil, fmt.Errorf("embedded negotiator: %w", err)
 	}
 	// STARTD_AD_REEVAL_EXPR: honor a startd's WantAdRevaluate request to keep a
 	// stale/lower-sequence machine ad; passthrough when unused.
 	adSrc := source.NewReevalSource(src, configString(cfg, "STARTD_AD_REEVAL_EXPR"))
-
-	acctCfg := accountant.ConfigFromKnobs(cfg.Get)
-	acctCfg.LogFile = accountantLogFile(cfg)
-	acct, err := accountant.New(acctCfg)
-	if err != nil {
-		return fmt.Errorf("embedded negotiator: %w", err)
-	}
 
 	// Client security for the NEGOTIATE sessions toward schedds. Encryption is
 	// REQUIRED: the claim ids in PERMISSION_AND_AD are secrets the C++ schedd
 	// reads with get_secret, which is a plain string on an encrypted channel.
 	sessionSec, err := htcondor.GetSecurityConfig(cfg, commands.NEGOTIATE, "CLIENT")
 	if err != nil {
-		return fmt.Errorf("embedded negotiator: schedd security config: %w", err)
+		return nil, fmt.Errorf("embedded negotiator: schedd security config: %w", err)
 	}
 	sessionSec.Encryption = security.SecurityRequired
 	// With tracing on, each NEGOTIATE handshake carries its round's span, which a
@@ -454,65 +452,104 @@ func maybeStartEmbeddedNegotiator(ctx context.Context, d *daemon.Daemon, cfg *co
 	cycleCfg.Logger = d.Slog()
 	sfOpts := append(protocol.KnobOptions(cfg.Get),
 		protocol.WithNegotiatorName(cycleCfg.NegotiatorName), protocol.WithLogger(d.Slog()))
-	sf := protocol.NewFactory(sessionSec, sfOpts...)
-	cyc, err := cycle.New(src, acct, sf, cycleCfg)
-	if err != nil {
-		return fmt.Errorf("embedded negotiator: %w", err)
-	}
-
-	negCfg := negotiator.Config{
-		Source:         adSrc,
-		Accountant:     acct,
-		Cycle:          cyc,
-		NegotiatorName: cycleCfg.NegotiatorName,
-		AdvertisedAddr: pubAddr,
-		Authorizer:     authorize,
-		Logger:         d.Slog(),
-	}
-	negCfg.ApplyKnobs(cfg.Get)
-	neg, err := negotiator.New(negCfg)
-	if err != nil {
-		return fmt.Errorf("embedded negotiator: %w", err)
-	}
-	neg.RegisterOn(srv)
-	neg.StartBackground(ctx)
-
-	// NEGOTIATOR_WAKE_ON_NEW_SUBMITTER: start a cycle early when a submitter
-	// newly has idle jobs, as a schedd's RESCHEDULE would (flocking schedds
-	// send none to a negotiator that does not authorize them at DAEMON).
 	wakeOnNew := configBool(cfg, "NEGOTIATOR_WAKE_ON_NEW_SUBMITTER", true)
-	if wakeOnNew {
-		dw, err := source.NewDemandWatcher(source.EmbeddedSubmitterWatch(st), source.DemandConfig{
-			SubmitterConstraint: configString(cfg, "NEGOTIATOR_SUBMITTER_CONSTRAINT"),
-			Wake:                neg.Wake,
-			Logger:              d.Slog(),
-		})
-		if err != nil {
-			return fmt.Errorf("embedded negotiator: %w", err)
-		}
-		go dw.Run(ctx)
-	}
-	slog.Info("embedded negotiator enabled", "advertised_address", pubAddr,
-		"accountant_db", acctCfg.LogFile, "wake_on_new_submitter", wakeOnNew)
-	return nil
-}
 
-// accountantLogFile resolves the accountant state file: ACCOUNTANT_DATABASE_FILE
-// if the configuration sets it, else $(SPOOL)/GoAccountant.log, else "" (memory-only, with a warning).
-// GoAccountant.log is the Go-native format — deliberately NOT Accountantnew.log,
-// so a C++ negotiator's ClassAdLog is never clobbered or misparsed.
-func accountantLogFile(cfg *config.Config) string {
-	// HTCondor's param table defaults ACCOUNTANT_DATABASE_FILE to
-	// $(SPOOL)/Accountantnew.log, the C++ negotiator's file, so only a value the
-	// configuration sets counts.
-	if v, ok := cfg.Get("ACCOUNTANT_DATABASE_FILE"); ok && strings.TrimSpace(v) != "" && !cfg.IsDefault("ACCOUNTANT_DATABASE_FILE") {
-		return strings.TrimSpace(v)
+	acctStore, err := acctstore.Open(cfg, d.Slog())
+	if err != nil {
+		return nil, fmt.Errorf("embedded negotiator: %w", err)
 	}
-	if spool, ok := cfg.Get("SPOOL"); ok && strings.TrimSpace(spool) != "" {
-		return filepath.Join(strings.TrimSpace(spool), "GoAccountant.log")
+	acctCfg := accountant.ConfigFromKnobs(cfg.Get)
+	acctStore.Apply(&acctCfg)
+	acctCfg.Logger = d.Slog()
+
+	start := func(ctx context.Context, acct *accountant.Accountant) (func(), error) {
+		sf := protocol.NewFactory(sessionSec, sfOpts...)
+		cyc, err := cycle.New(src, acct, sf, cycleCfg)
+		if err != nil {
+			return nil, err
+		}
+		negCfg := negotiator.Config{
+			Source:         adSrc,
+			Accountant:     acct,
+			Cycle:          cyc,
+			NegotiatorName: cycleCfg.NegotiatorName,
+			AdvertisedAddr: pubAddr,
+			Authorizer:     authorize,
+			Logger:         d.Slog(),
+		}
+		negCfg.ApplyKnobs(cfg.Get)
+		neg, err := negotiator.New(negCfg)
+		if err != nil {
+			return nil, err
+		}
+		// NEGOTIATOR_WAKE_ON_NEW_SUBMITTER: start a cycle early when a submitter
+		// newly has idle jobs, as a schedd's RESCHEDULE would (flocking schedds
+		// send none to a negotiator that does not authorize them at DAEMON).
+		var dw *source.DemandWatcher
+		if wakeOnNew {
+			if dw, err = source.NewDemandWatcher(source.EmbeddedSubmitterWatch(st), source.DemandConfig{
+				SubmitterConstraint: configString(cfg, "NEGOTIATOR_SUBMITTER_CONSTRAINT"),
+				Wake:                neg.Wake,
+				Logger:              d.Slog(),
+			}); err != nil {
+				return nil, err
+			}
+		}
+		neg.RegisterOn(srv)
+		stop := neg.StartBackground(ctx)
+		if dw != nil {
+			go dw.Run(ctx)
+		}
+		slog.Info("embedded negotiator enabled", "advertised_address", pubAddr,
+			"accountant_store", acctStore.Kind, "accountant_at", acctStore.Where, "wake_on_new_submitter", wakeOnNew)
+		return func() { stop(); sf.CloseAll() }, nil
 	}
-	slog.Warn("no ACCOUNTANT_DATABASE_FILE or SPOOL configured; accountant state is memory-only")
-	return ""
+
+	ctx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	if !acctStore.Remote() {
+		acct, err := accountant.New(acctCfg)
+		if err != nil {
+			cancel()
+			return nil, fmt.Errorf("embedded negotiator: %w", err)
+		}
+		stop, err := start(ctx, acct)
+		if err != nil {
+			cancel()
+			_ = acct.Close()
+			return nil, fmt.Errorf("embedded negotiator: %w", err)
+		}
+		go func() {
+			defer close(done)
+			<-ctx.Done()
+			stop()
+			_ = acct.Close()
+		}()
+	} else {
+		slog.Info("embedded negotiator waiting for its accountant to load", "accountant_at", acctStore.Where)
+		go func() {
+			defer close(done)
+			acct, err := accountant.NewContext(ctx, acctCfg)
+			if err != nil {
+				if ctx.Err() == nil {
+					slog.Error("embedded negotiator: loading the accountant failed; the negotiator does not run", "err", err.Error())
+				}
+				return
+			}
+			defer func() { _ = acct.Close() }()
+			stop, err := start(ctx, acct)
+			if err != nil {
+				slog.Error("embedded negotiator: starting failed; the negotiator does not run", "err", err.Error())
+				return
+			}
+			<-ctx.Done()
+			stop()
+		}()
+	}
+	return func() {
+		cancel()
+		<-done
+	}, nil
 }
 
 // configString reads a string knob, trimmed ("" when unset).
@@ -743,9 +780,9 @@ func buildBaseBackend(cfg *config.Config, log *logging.Logger) (store.Backend, e
 		}
 		return b, nil
 	case "db", "database", "remote":
-		resolve, source, err := dbAddrResolver(cfg)
+		resolve, source, err := htcdb.AddrResolver(cfg, "COLLECTOR_DB_HOST", "COLLECTOR_DB_ADDRESS_FILE")
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("collector: %w", err)
 		}
 		// Surface a startup misconfiguration up front rather than as an endless reconnect
 		// loop, but tolerate a transient absence (the database may not have started yet --
@@ -761,98 +798,10 @@ func buildBaseBackend(cfg *config.Config, log *logging.Logger) (store.Backend, e
 		writeConns := configInt(cfg, "COLLECTOR_DB_WRITE_CONNS", store.DefaultWriteConns)
 		log.Info(logging.DestinationGeneral, "collector ad store: external database over CEDAR",
 			"source", source, "retry_max_elapsed", policy.MaxElapsed.String(), "read_conns", readConns, "write_conns", writeConns)
-		return store.NewRPCBackendPool(context.Background(), dbrpcDial(cfg, resolve), policy, readConns, writeConns), nil
+		return store.NewRPCBackendPool(context.Background(), htcdb.Dial(cfg, resolve), policy, readConns, writeConns), nil
 	default:
 		return nil, fmt.Errorf("collector: unknown COLLECTOR_STORE %q (want \"memory\", \"embedded\", or \"db\")", kind)
 	}
-}
-
-// dbSessionCommand is htcondordb's DBSession CEDAR command (command.DBSession =
-// TRANSFERD_BASE 74000): the multiplexed dbrpc session. Defined locally to avoid
-// a dependency on the htcondordb daemon module for one protocol constant.
-const dbSessionCommand = 74000
-
-// dbrpcDial returns a dial that opens a fresh authenticated CEDAR DBSession to the
-// remote database at addr and wraps its stream as a dbrpc MsgConn. The collector
-// authenticates (PREFERRED) so it maps to a privileged identity that can write
-// and read private ads -- it applies per-client redaction itself. The returned
-// MsgConn's Close also closes the CEDAR connection.
-// dbrpcDial returns a dial function for the RPC backend. resolve yields the database's
-// current address and is called on EVERY (re)connect, so a database restart -- which
-// changes its shared-port address -- is picked up on the next reconnect without a
-// collector restart or reconfigure (see dbAddrResolver).
-func dbrpcDial(cfg *config.Config, resolve func() (string, error)) func(context.Context) (dbrpc.MsgConn, error) {
-	return func(ctx context.Context) (dbrpc.MsgConn, error) {
-		addr, err := resolve()
-		if err != nil {
-			return nil, fmt.Errorf("connect to ad database: %w", err)
-		}
-		sec, err := htcondor.GetSecurityConfig(cfg, dbSessionCommand, "CLIENT")
-		if err != nil {
-			return nil, fmt.Errorf("building db-session security config: %w", err)
-		}
-		sec.Command = dbSessionCommand
-		if sec.Authentication == security.SecurityOptional {
-			sec.Authentication = security.SecurityPreferred
-		}
-		connCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
-		defer cancel()
-		cl, err := cedarclient.ConnectAndAuthenticate(connCtx, addr, sec)
-		if err != nil {
-			return nil, fmt.Errorf("connecting to remote database %s: %w", addr, err)
-		}
-		return &closingMsgConn{MsgConn: dbrpc.NewCedarConn(ctx, cl.GetStream()), also: cl.Close}, nil
-	}
-}
-
-// dbAddrResolver builds the address resolver for the remote-database backend, plus a
-// human-readable description for the startup log. Precedence:
-//   - COLLECTOR_DB_HOST, if set, is a STATIC override (the address never changes).
-//   - Otherwise the address is read from htcondordb's address file on every dial, so a
-//     restarted database (new shared-port address) is reconnected automatically. The path
-//     is COLLECTOR_DB_ADDRESS_FILE, else htcondordb's own address file (dbAddressFilePath),
-//     matching how htcondordb-cli locates the daemon.
-//
-// The file is re-read per dial; the path is resolved once here.
-func dbAddrResolver(cfg *config.Config) (func() (string, error), string, error) {
-	if host, ok := cfg.Get("COLLECTOR_DB_HOST"); ok && strings.TrimSpace(host) != "" {
-		h := strings.TrimSpace(host)
-		return func() (string, error) { return h, nil }, "COLLECTOR_DB_HOST", nil
-	}
-	path := dbAddressFilePath(cfg)
-	if path == "" {
-		return nil, "", fmt.Errorf("collector: the external database backend needs COLLECTOR_DB_HOST " +
-			"or a resolvable address file (set COLLECTOR_DB_ADDRESS_FILE, or LOG so $(LOG)/.htcondordb_address can be found)")
-	}
-	// FileAddressResolver re-reads path on every dial (see the reconnect note above);
-	// the first-non-empty-line / bracket-tolerant parsing lives in golang-htcondor.
-	return htcondor.FileAddressResolver(path), "address file " + path, nil
-}
-
-// dbAddressFilePath resolves the path to htcondordb's address file. COLLECTOR_DB_ADDRESS_FILE
-// is the collector-specific override; otherwise it defers to htcondordb's own convention via
-// htcondor.AddressFilePath -- HTCONDORDB_ADDRESS_FILE if the operator set it, else
-// $(LOG)/.htcondordb_address. Empty when none of those resolve.
-func dbAddressFilePath(cfg *config.Config) string {
-	if p, ok := cfg.Get("COLLECTOR_DB_ADDRESS_FILE"); ok && strings.TrimSpace(p) != "" {
-		return strings.TrimSpace(p)
-	}
-	return htcondor.AddressFilePath(cfg, "HTCONDORDB")
-}
-
-// closingMsgConn augments a dbrpc MsgConn's Close to also tear down the CEDAR
-// connection the stream rides on.
-type closingMsgConn struct {
-	dbrpc.MsgConn
-	also func() error
-}
-
-func (c *closingMsgConn) Close() error {
-	err := c.MsgConn.Close()
-	if c.also != nil {
-		_ = c.also()
-	}
-	return err
 }
 
 // collectorDBPath is the on-disk directory for the embedded database store:

@@ -93,7 +93,7 @@ func (a *Accountant) checkClaimedOrMatched(slot *classad.ClassAd, customer strin
 // Resource record (Accountant.cpp:816).
 func (a *Accountant) AddMatch(submitter string, slotAd *classad.ClassAd, now time.Time) {
 	a.mu.Lock()
-	defer a.mu.Unlock()
+	defer a.unlockNondurable()
 	name, ok := getResourceName(slotAd)
 	if !ok {
 		return
@@ -151,7 +151,7 @@ func (a *Accountant) addMatchLocked(customer, resourceName string, weight float6
 // deletes the Resource record (Accountant.cpp:944).
 func (a *Accountant) RemoveMatch(resourceName string, now time.Time) {
 	a.mu.Lock()
-	defer a.mu.Unlock()
+	defer a.unlockNondurable()
 	a.removeMatchLocked(resourceName, now.Unix())
 }
 
@@ -236,7 +236,7 @@ func (a *Accountant) removeMatchLocked(resourceName string, T int64) {
 // matching the C++ semantics.
 func (a *Accountant) CheckMatches(slotAds []*classad.ClassAd, now time.Time) {
 	a.mu.Lock()
-	defer a.mu.Unlock()
+	defer a.unlock()
 
 	// Index live slots by resource name.
 	live := make(map[string]*classad.ClassAd, len(slotAds))

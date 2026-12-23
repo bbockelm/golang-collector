@@ -21,7 +21,7 @@ var errNoName = errors.New("accountant: empty submitter name")
 // Accountant::ReportState(bool) (Accountant.cpp:1418).
 func (a *Accountant) ReportState(rollup bool) *classad.ClassAd {
 	a.mu.Lock()
-	defer a.mu.Unlock()
+	defer a.unlock()
 
 	ad := classad.New()
 	ad.InsertAttr("LastUpdate", a.lastUpdate)
@@ -149,7 +149,7 @@ func (a *Accountant) ReportStateAds(negotiatorName string, now time.Time) []*cla
 
 func (a *Accountant) accountingAds(negotiatorName string, now time.Time, onlyWithUsage bool) []*classad.ClassAd {
 	a.mu.Lock()
-	defer a.mu.Unlock()
+	defer a.unlock()
 
 	nameToNode := map[string]*negotiator.GroupNode{}
 	for _, n := range BreadthFirst(a.groupTreeLocked()) {
@@ -209,7 +209,7 @@ func (a *Accountant) accountingAds(negotiatorName string, now time.Time, onlyWit
 // advances the resource index for a group -- no Name<i> is emitted).
 func (a *Accountant) ResList(submitter string) *classad.ClassAd {
 	a.mu.Lock()
-	defer a.mu.Unlock()
+	defer a.unlock()
 
 	ad := classad.New()
 	group := isGroupName(submitter)
@@ -249,7 +249,7 @@ func (a *Accountant) SetPriorityFactor(submitter string, factor float64) error {
 		factor = minPriorityFactor
 	}
 	a.mu.Lock()
-	defer a.mu.Unlock()
+	defer a.unlock()
 	a.store.setFloat(tableCustomer, submitter, attrPriorityFactor, factor)
 	return nil
 }
@@ -261,7 +261,7 @@ func (a *Accountant) SetPriority(submitter string, priority float64) error {
 		return errNoName
 	}
 	a.mu.Lock()
-	defer a.mu.Unlock()
+	defer a.unlock()
 	a.store.setFloat(tableCustomer, submitter, attrPriority, priority)
 	return nil
 }
@@ -274,7 +274,7 @@ func (a *Accountant) SetAccumUsage(submitter string, accumUsage float64) error {
 		return errNoName
 	}
 	a.mu.Lock()
-	defer a.mu.Unlock()
+	defer a.unlock()
 	a.store.setFloat(tableCustomer, submitter, attrWeightedAccumulatedUsage, accumUsage)
 	return nil
 }
@@ -286,7 +286,7 @@ func (a *Accountant) SetCeiling(submitter string, ceiling int64) error {
 		return errNoName
 	}
 	a.mu.Lock()
-	defer a.mu.Unlock()
+	defer a.unlock()
 	a.store.setInt(tableCustomer, submitter, attrCeiling, ceiling)
 	return nil
 }
@@ -298,7 +298,7 @@ func (a *Accountant) SetFloor(submitter string, floor int64) error {
 		return errNoName
 	}
 	a.mu.Lock()
-	defer a.mu.Unlock()
+	defer a.unlock()
 	a.store.setInt(tableCustomer, submitter, attrFloor, floor)
 	return nil
 }
@@ -313,7 +313,7 @@ func (a *Accountant) SetSubmitterShare(submitter string, share, limit float64) e
 		return errNoName
 	}
 	a.mu.Lock()
-	defer a.mu.Unlock()
+	defer a.unlock()
 	a.store.setFloat(tableCustomer, submitter, attrSubmitterShare, share)
 	a.store.setFloat(tableCustomer, submitter, attrSubmitterLimit, limit)
 	return nil
@@ -326,7 +326,7 @@ func (a *Accountant) SetBeginTime(submitter string, t time.Time) error {
 		return errNoName
 	}
 	a.mu.Lock()
-	defer a.mu.Unlock()
+	defer a.unlock()
 	a.store.setInt(tableCustomer, submitter, attrBeginUsageTime, t.Unix())
 	return nil
 }
@@ -338,7 +338,7 @@ func (a *Accountant) SetLastTime(submitter string, t time.Time) error {
 		return errNoName
 	}
 	a.mu.Lock()
-	defer a.mu.Unlock()
+	defer a.unlock()
 	a.store.setInt(tableCustomer, submitter, attrLastUsageTime, t.Unix())
 	return nil
 }
@@ -350,7 +350,7 @@ func (a *Accountant) ResetUsage(submitter string) error {
 		return errNoName
 	}
 	a.mu.Lock()
-	defer a.mu.Unlock()
+	defer a.unlock()
 	a.resetUsageLocked(submitter, time.Now().Unix())
 	return nil
 }
@@ -359,7 +359,7 @@ func (a *Accountant) ResetUsage(submitter string) error {
 // Accountant.cpp:406).
 func (a *Accountant) ResetAllUsage() error {
 	a.mu.Lock()
-	defer a.mu.Unlock()
+	defer a.unlock()
 	T := time.Now().Unix()
 	var names []string
 	a.store.forEach(tableCustomer, func(name string, _ *record) bool {
@@ -385,7 +385,7 @@ func (a *Accountant) DeleteRecord(submitter string) error {
 		return errNoName
 	}
 	a.mu.Lock()
-	defer a.mu.Unlock()
+	defer a.unlock()
 	a.store.deleteRecord(tableCustomer, submitter)
 	return nil
 }

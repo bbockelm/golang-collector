@@ -25,13 +25,13 @@ USE_RESOURCE_REQUEST_COUNTS gap false fetches one job per request
 
 # Daemon behavior.
 COLLECTOR_HOST_FOR_NEGOTIATOR gap collector to query instead of COLLECTOR_HOST
-MAX_ACCOUNTANT_DATABASE_SIZE gap accountant log compaction threshold
 NEGOTIATOR_CLASSAD_USER_MAP_NAMES gap PRIORITY_FACTOR_AUTHORIZATION user map for SET_PRIORITYFACTOR
 NEGOTIATOR_READ_CONFIG_BEFORE_CYCLE gap reread configuration before each cycle
 NEGOTIATOR_TIMEOUT gap socket timeout for schedd and startd connections
 NEGOTIATOR_UPDATE_AFTER_CYCLE gap advertise the NegotiatorAd after every cycle
 
 # Performance and testing knobs with no Go counterpart.
+MAX_ACCOUNTANT_DATABASE_SIZE ignored the accountant store is a collection, compacted at most once a minute
 HFS_MAX_ALLOCATION_ROUNDS ignored pre-8.x alias of GROUP_QUOTA_MAX_ALLOCATION_ROUNDS
 HFS_ROUND_ROBIN_RATE ignored pre-8.x alias of GROUP_QUOTA_ROUND_ROBIN_RATE
 INSERT_NEGOTIATOR_CYCLE_TEST_DURATION ignored test-only sleep

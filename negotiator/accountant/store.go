@@ -1,11 +1,12 @@
 package accountant
 
 import (
-	"bufio"
-	"encoding/json"
+	"context"
 	"fmt"
-	"os"
+	"log/slog"
 	"sort"
+
+	"github.com/PelicanPlatform/classad/classad"
 )
 
 // table enumerates the three key namespaces of the accountant state store,
@@ -15,8 +16,8 @@ import (
 //   - tableCustomer "Customer.<name>"  per submitter AND per bare group name
 //   - tableResource "Resource.<key>"   per match, keyed "<startdName>@<ip>"
 //
-// Keeping this shape makes the deferred Accountantnew.log importer a pure
-// format adapter.
+// The persisted key of a record is the namespace prefix plus its key, as in the
+// C++ journal, so the Accountantnew.log importer is a pure format adapter.
 type table uint8
 
 const (
@@ -36,6 +37,17 @@ func (t table) String() string {
 		return "Resource"
 	}
 	return "?"
+}
+
+// prefix is the table's C++ ClassAdLog key prefix.
+func (t table) prefix() string {
+	switch t {
+	case tableCustomer:
+		return cppPrefixCustomer
+	case tableResource:
+		return cppPrefixResource
+	}
+	return cppPrefixAcct
 }
 
 // record is one stored ClassAd-like entry: a map of attribute name to a typed
@@ -90,134 +102,63 @@ func (r *record) has(attr string) bool {
 	return ok
 }
 
-// Store is the accountant's persistent state store: an in-memory map of records
-// in the three C++ namespaces, backed by an append-only, line-oriented
-// transaction log for durability.
+// Store is the accountant's state: the three C++ tables held in memory, which
+// the accountant reads and writes, persisted through a Backend as whole records
+// under their C++ ClassAdLog keys.
 //
-// Log format ("native", documented): one JSON object per line, each describing
-// a single mutation applied in order. On Open the log is replayed to
-// reconstruct the in-memory maps, then the file is reopened for append.
+// Mutations mark their record dirty. commit, called at the end of every
+// accountant operation, hands the dirty records to the backend as one
+// transaction: a record that still exists is written whole, one that was
+// deleted is deleted. A commit the backend refuses keeps its records dirty, so
+// they go out with the next commit (the latest value of each key wins).
 //
-//	{"op":"set","tbl":1,"key":"alice@pool","attr":"Priority","kind":"f","f":0.5}
-//	{"op":"set","tbl":1,"key":"alice@pool","attr":"BeginUsageTime","kind":"i","i":123}
-//	{"op":"del","tbl":1,"key":"alice@pool"}
-//
-//	op   : "set" (set one attribute) or "del" (delete an entire record)
-//	tbl  : table index (0=Accountant, 1=Customer, 2=Resource)
-//	kind : value kind for a "set" -- "i" int64, "f" float64, "s" string
-//	i/f/s: the value, whichever matches kind
-//
-// A path of "" makes the store memory-only (no file), which the unit tests use.
-//
-// The Store is safe for concurrent use; callers that need a compound sequence
-// of operations to be atomic (e.g. the accountant's AddMatch) hold their own
-// higher-level lock -- the Store never calls back into its callers, so there is
-// no lock cycle.
+// The Store is not safe for concurrent use; the Accountant serializes every
+// access under its mutex.
 type Store struct {
-	tables [numTables]map[string]*record
-	path   string
-	f      *os.File
-	w      *bufio.Writer
+	tables  [numTables]map[string]*record
+	dirty   map[string]struct{} // full keys changed since the last successful commit
+	backend Backend             // nil: memory only
+	failing bool                // the last commit failed (logged once until one succeeds)
+	log     *slog.Logger
 }
 
-type logEntry struct {
-	Op   string  `json:"op"`
-	Tbl  int     `json:"tbl"`
-	Key  string  `json:"key"`
-	Attr string  `json:"attr,omitempty"`
-	Kind string  `json:"kind,omitempty"`
-	I    int64   `json:"i,omitempty"`
-	F    float64 `json:"f,omitempty"`
-	S    string  `json:"s,omitempty"`
-}
-
-// OpenStore opens (or creates) a state store. When path is "" the store is
-// memory-only: nothing is read or written and Close is a no-op.
-func OpenStore(path string) (*Store, error) {
-	s := &Store{path: path}
+// newStore returns an empty store persisting through backend (nil for memory
+// only).
+func newStore(backend Backend, log *slog.Logger) *Store {
+	if log == nil {
+		log = slog.Default()
+	}
+	s := &Store{dirty: map[string]struct{}{}, backend: backend, log: log}
 	for i := range s.tables {
 		s.tables[i] = make(map[string]*record)
 	}
-	if path == "" {
-		return s, nil
-	}
-	if err := s.replay(path); err != nil {
-		return nil, err
-	}
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
-	if err != nil {
-		return nil, err
-	}
-	s.f = f
-	s.w = bufio.NewWriter(f)
-	return s, nil
+	return s
 }
 
-func (s *Store) replay(path string) error {
-	f, err := os.Open(path)
+// load replaces the in-memory tables with the backend's records. Keys outside
+// the three namespaces are ignored.
+func (s *Store) load(ctx context.Context) error {
+	if s.backend == nil {
+		return nil
+	}
+	ads, err := s.backend.Load(ctx)
 	if err != nil {
-		if os.IsNotExist(err) {
-			return nil
-		}
 		return err
 	}
-	defer func() { _ = f.Close() }()
-	sc := bufio.NewScanner(f)
-	sc.Buffer(make([]byte, 0, 64*1024), 8*1024*1024)
-	line := 0
-	for sc.Scan() {
-		line++
-		b := sc.Bytes()
-		if len(b) == 0 {
+	for full, ad := range ads {
+		tbl, key, ok := splitCppKey(full)
+		if !ok {
 			continue
 		}
-		var e logEntry
-		if err := json.Unmarshal(b, &e); err != nil {
-			return fmt.Errorf("accountant store: corrupt log line %d: %w", line, err)
-		}
-		if e.Tbl < 0 || e.Tbl >= int(numTables) {
-			return fmt.Errorf("accountant store: bad table %d on log line %d", e.Tbl, line)
-		}
-		tbl := table(e.Tbl)
-		switch e.Op {
-		case "del":
-			delete(s.tables[tbl], e.Key)
-		case "set":
-			r := s.tables[tbl][e.Key]
-			if r == nil {
-				r = newRecord()
-				s.tables[tbl][e.Key] = r
-			}
-			switch e.Kind {
-			case "i":
-				r.attrs[e.Attr] = e.I
-			case "f":
-				r.attrs[e.Attr] = e.F
-			case "s":
-				r.attrs[e.Attr] = e.S
-			default:
-				return fmt.Errorf("accountant store: bad kind %q on log line %d", e.Kind, line)
-			}
-		default:
-			return fmt.Errorf("accountant store: bad op %q on log line %d", e.Op, line)
-		}
+		s.tables[tbl][key] = recordFromAd(ad)
 	}
-	return sc.Err()
+	return nil
 }
 
-func (s *Store) append(e *logEntry) {
-	if s.w == nil {
-		return
-	}
-	b, err := json.Marshal(e)
-	if err != nil {
-		return
-	}
-	_, _ = s.w.Write(b)
-	_ = s.w.WriteByte('\n')
-	// Flush eagerly so a concurrent reopen (tests, crash recovery) sees the
-	// committed state. The OS page cache absorbs the cost.
-	_ = s.w.Flush()
+func fullKey(tbl table, key string) string { return tbl.prefix() + key }
+
+func (s *Store) markDirty(tbl table, key string) {
+	s.dirty[fullKey(tbl, key)] = struct{}{}
 }
 
 func (s *Store) ensure(tbl table, key string) *record {
@@ -225,26 +166,26 @@ func (s *Store) ensure(tbl table, key string) *record {
 	if r == nil {
 		r = newRecord()
 		s.tables[tbl][key] = r
+		s.markDirty(tbl, key)
 	}
 	return r
 }
 
-// setFloat / setInt / setString update the in-memory record and append the
-// mutation to the log.
-func (s *Store) setFloat(tbl table, key, attr string, v float64) {
-	s.ensure(tbl, key).attrs[attr] = v
-	s.append(&logEntry{Op: "set", Tbl: int(tbl), Key: key, Attr: attr, Kind: "f", F: v})
+// set stores one attribute value, marking the record dirty when it changes.
+func (s *Store) set(tbl table, key, attr string, v any) {
+	r := s.ensure(tbl, key)
+	if old, ok := r.attrs[attr]; ok && old == v {
+		return
+	}
+	r.attrs[attr] = v
+	s.markDirty(tbl, key)
 }
 
-func (s *Store) setInt(tbl table, key, attr string, v int64) {
-	s.ensure(tbl, key).attrs[attr] = v
-	s.append(&logEntry{Op: "set", Tbl: int(tbl), Key: key, Attr: attr, Kind: "i", I: v})
-}
+func (s *Store) setFloat(tbl table, key, attr string, v float64) { s.set(tbl, key, attr, v) }
 
-func (s *Store) setString(tbl table, key, attr, v string) {
-	s.ensure(tbl, key).attrs[attr] = v
-	s.append(&logEntry{Op: "set", Tbl: int(tbl), Key: key, Attr: attr, Kind: "s", S: v})
-}
+func (s *Store) setInt(tbl table, key, attr string, v int64) { s.set(tbl, key, attr, v) }
+
+func (s *Store) setString(tbl table, key, attr, v string) { s.set(tbl, key, attr, v) }
 
 func (s *Store) getFloat(tbl table, key, attr string) (float64, bool) {
 	if r := s.tables[tbl][key]; r != nil {
@@ -277,7 +218,7 @@ func (s *Store) deleteRecord(tbl table, key string) {
 		return
 	}
 	delete(s.tables[tbl], key)
-	s.append(&logEntry{Op: "del", Tbl: int(tbl), Key: key})
+	s.markDirty(tbl, key)
 }
 
 // forEach visits every record in a table in deterministic (sorted-key) order so
@@ -299,21 +240,144 @@ func (s *Store) forEach(tbl table, fn func(key string, r *record) bool) {
 
 func (s *Store) count(tbl table) int { return len(s.tables[tbl]) }
 
-// Close flushes and closes the transaction log. It is a no-op for a
-// memory-only store.
-func (s *Store) Close() error {
-	if s.f == nil {
+// commit writes the dirty records to the backend as one transaction. durable
+// false lets the backend defer its disk flush (the C++
+// CommitNondurableTransaction AddMatch and RemoveMatch use). It returns the
+// backend's error; the records stay dirty in that case.
+func (s *Store) commit(durable bool) error {
+	if len(s.dirty) == 0 {
 		return nil
 	}
-	if s.w != nil {
-		if err := s.w.Flush(); err != nil {
-			return err
-		}
+	if s.backend == nil {
+		clear(s.dirty)
+		return nil
 	}
-	// Sync failures on some filesystems are non-fatal for our purposes.
-	_ = s.f.Sync()
-	err := s.f.Close()
-	s.f = nil
-	s.w = nil
+	changes := make([]Change, 0, len(s.dirty))
+	for full := range s.dirty {
+		tbl, key, _ := splitCppKey(full)
+		c := Change{Key: full}
+		if r, ok := s.tables[tbl][key]; ok {
+			c.Ad = r.toAd()
+		}
+		changes = append(changes, c)
+	}
+	sort.Slice(changes, func(i, j int) bool { return changes[i].Key < changes[j].Key })
+	if err := s.backend.Commit(changes, durable); err != nil {
+		if !s.failing {
+			s.log.Error("accountant: saving state failed; keeping the changes to retry with the next commit",
+				"records", len(changes), "err", err.Error())
+			s.failing = true
+		}
+		return err
+	}
+	if s.failing {
+		s.log.Info("accountant: saving state works again", "records", len(changes))
+		s.failing = false
+	}
+	clear(s.dirty)
+	return nil
+}
+
+// Close commits what is still dirty and closes the backend.
+func (s *Store) Close() error {
+	if s.backend == nil {
+		return nil
+	}
+	cerr := s.commit(true)
+	err := s.backend.Close()
+	s.backend = nil
+	if cerr != nil {
+		return cerr
+	}
 	return err
 }
+
+// toAd renders the record as a ClassAd of literal attributes.
+func (r *record) toAd() *classad.ClassAd {
+	ad := classad.New()
+	for name, v := range r.attrs {
+		switch x := v.(type) {
+		case int64:
+			ad.InsertAttr(name, x)
+		case float64:
+			ad.InsertAttrFloat(name, x)
+		case string:
+			ad.InsertAttrString(name, x)
+		}
+	}
+	return ad
+}
+
+// realAttrs are the attributes the accountant stores as reals. A ClassAd's text
+// can render an integral real without its decimal point (an HTCondorDB lookup
+// returns "PriorityFactor = 1000" for 1000.0), so recordFromAd reads these back
+// as reals whatever their text looks like.
+var realAttrs = map[string]bool{
+	attrPriority: true, attrPriorityFactor: true, attrAccumulatedUsage: true,
+	attrWeightedAccumulatedUsage: true, attrWeightedResourcesUsed: true,
+	attrHierWeightedResourcesUsed: true, attrWeightedUnchargedTime: true,
+	attrSlotWeight: true, attrRoundRobinTime: true, attrSubmitterShare: true,
+	attrSubmitterLimit: true, attrLimitCount: true,
+}
+
+// recordFromAd reads a stored ad back into a record: integer, real and string
+// attributes keep their kind (realAttrs are always reals), booleans become 0/1
+// as in the C++ importer, and anything else is skipped.
+func recordFromAd(ad *classad.ClassAd) *record {
+	r := newRecord()
+	if ad == nil {
+		return r
+	}
+	for _, name := range ad.GetAttributes() {
+		v := ad.EvaluateAttr(name)
+		switch {
+		case v.IsInteger() && realAttrs[name]:
+			i, _ := v.IntValue()
+			r.attrs[name] = float64(i)
+		case v.IsInteger():
+			i, _ := v.IntValue()
+			r.attrs[name] = i
+		case v.IsReal():
+			f, _ := v.RealValue()
+			r.attrs[name] = f
+		case v.IsString():
+			str, _ := v.StringValue()
+			r.attrs[name] = str
+		case v.IsBool():
+			b, _ := v.BoolValue()
+			if b {
+				r.attrs[name] = int64(1)
+			} else {
+				r.attrs[name] = int64(0)
+			}
+		}
+	}
+	return r
+}
+
+// loadImported copies imported ads (full C++ keys) into the store as dirty
+// records, so the next commit persists them. It returns how many records were
+// loaded.
+func (s *Store) loadImported(ads map[string]*ImportedAd) int {
+	n := 0
+	for full, ad := range ads {
+		tbl, key, ok := splitCppKey(full)
+		if !ok {
+			continue
+		}
+		r := newRecord()
+		for attr, v := range ad.Attrs {
+			switch v.(type) {
+			case int64, float64, string:
+				r.attrs[attr] = v
+			}
+		}
+		s.tables[tbl][key] = r
+		s.markDirty(tbl, key)
+		n++
+	}
+	return n
+}
+
+// errClosed is returned by a backend used after Close.
+var errClosed = fmt.Errorf("accountant: store is closed")
