@@ -251,3 +251,38 @@ Priority=2.0`),
 		t.Errorf("accounting table = %d, want 2", n)
 	}
 }
+
+// TestEmbeddedSnapshot_KeepsSubmitterCapability checks that the submitter ad's
+// Capability (the schedd's negotiator session) reaches the snapshot: the
+// embedded source reads the store unredacted.
+func TestEmbeddedSnapshot_KeepsSubmitterCapability(t *testing.T) {
+	const capability = "<127.0.0.1:9618>#1700000000#7#[Encryption=\"YES\";]secret"
+	ads, err := negtest.ParseAds(`MyType = "Submitter"
+Name = "alice@pool"
+ScheddName = "schedd@pool"
+ScheddIpAddr = "<127.0.0.1:9618>"
+MyAddress = "<127.0.0.1:9618>"
+SubmitterTag = ""
+IdleJobs = 1
+Capability = "<127.0.0.1:9618>#1700000000#7#[Encryption=\"YES\";]secret"
+`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st := store.New()
+	negtest.SeedStore(t, st, ads)
+	src, err := NewEmbedded(st, Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap, err := src.Snapshot(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(snap.Submitters) != 1 {
+		t.Fatalf("submitters = %d, want 1", len(snap.Submitters))
+	}
+	if got, _ := snap.Submitters[0].EvaluateAttrString("Capability"); got != capability {
+		t.Error("submitter Capability did not survive the embedded source")
+	}
+}

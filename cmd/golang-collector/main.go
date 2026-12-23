@@ -451,7 +451,9 @@ func maybeStartEmbeddedNegotiator(ctx context.Context, d *daemon.Daemon, cfg *co
 	}
 
 	cycleCfg := cycle.ConfigFromKnobs(cfg.Get)
-	sf := protocol.NewFactory(sessionSec, protocol.WithNegotiatorName(cycleCfg.NegotiatorName))
+	sfOpts := append(protocol.KnobOptions(cfg.Get),
+		protocol.WithNegotiatorName(cycleCfg.NegotiatorName), protocol.WithLogger(d.Slog()))
+	sf := protocol.NewFactory(sessionSec, sfOpts...)
 	cyc, err := cycle.New(src, acct, sf, cycleCfg)
 	if err != nil {
 		return fmt.Errorf("embedded negotiator: %w", err)

@@ -182,7 +182,9 @@ func run() error {
 	}
 
 	cycleCfg := cycle.ConfigFromKnobs(cfg.Get)
-	sf := protocol.NewFactory(sessionSec, protocol.WithNegotiatorName(cycleCfg.NegotiatorName))
+	sfOpts := append(protocol.KnobOptions(cfg.Get),
+		protocol.WithNegotiatorName(cycleCfg.NegotiatorName), protocol.WithLogger(d.Slog()))
+	sf := protocol.NewFactory(sessionSec, sfOpts...)
 	defer sf.CloseAll()
 	cyc, err := cycle.New(src, acct, sf, cycleCfg)
 	if err != nil {

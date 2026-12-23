@@ -164,6 +164,16 @@ it behind `AdSource` so both modes get it.
   otherwise work. (A lenient/locally-built `condor_userprio` may locate without
   it, which masked the gap until a distro build ran it in CI.)
 
+- **Schedd capability sessions.** Like C++, the negotiator dials a schedd on the
+  session in the submitter ad's `Capability` (while
+  `SEC_ENABLE_MATCH_PASSWORD_AUTHENTICATION` is on) and does not fall back to
+  authentication when the schedd rejects it. Three differences: the session is
+  imported when a dial needs it, not for every submitter ad at the start of the
+  cycle; a capability cedar cannot import (a cipher other than AES-GCM) is
+  logged and the dial authenticates instead, where C++ would fail it; and a warm
+  socket is dropped when the capability's schedd startup time changes (the
+  schedd restarted), where C++ keeps it until a write or read fails.
+
 ## Faithfully replicated — do NOT "simplify" these
 
 These look like quirks but are exact C++ parity; changing them will cause

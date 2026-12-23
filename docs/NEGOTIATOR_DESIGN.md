@@ -358,7 +358,8 @@ job id, and `Name` (slot); the claim id travels as a CEDAR string (optionally
 `" |<autocluster>|<cluster>.<proc>|"` when diagnostics are on. Sessions are
 NEGOTIATOR-authorized (schedd registers the handler at NEGOTIATOR/WRITE).
 Socket cache: one warm session per (schedd, submitter-tag), reused across
-cycles; EOF on the far side simply re-dials next cycle.
+cycles; EOF on the far side simply re-dials next cycle. A fresh dial rides the
+session in the submitter ad's `Capability` when there is one.
 
 C++-side confirmation (matchmaker.cpp:3958-4125, matchmaker_negotiate.cpp):
 

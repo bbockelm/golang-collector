@@ -86,7 +86,10 @@ type RejectRecord struct {
 
 // RoundLog is the record of one NEGOTIATE round (header + outcomes).
 type RoundLog struct {
-	Owner   string
+	Owner string
+	// User is the identity the connection serving the round authenticated as
+	// ("" when it did not authenticate).
+	User    string
 	Header  *classad.ClassAd
 	Matches []MatchRecord
 	Rejects []RejectRecord
@@ -112,8 +115,11 @@ const (
 type LoopbackSchedd struct {
 	srv *cedarserver.Server
 	ln  *countingListener
+	sec *security.SecurityConfig
+	seq atomic.Int64
 
 	mu             sync.Mutex
+	start          time.Time // startup time stamped into minted capabilities
 	rounds         [][]Group
 	roundIdx       int
 	logs           []*RoundLog
@@ -123,12 +129,24 @@ type LoopbackSchedd struct {
 }
 
 // Option configures a LoopbackSchedd at Start.
-type Option func(*countingListener)
+type Option func(*startConfig)
+
+type startConfig struct {
+	ln  *countingListener
+	sec *security.SecurityConfig
+}
 
 // WithTap records every byte the schedd reads off the wire (the negotiator->
 // schedd direction, which carries the PERMISSION_AND_AD claim string) so a test
 // can assert secrets never travel in cleartext.
-func WithTap() Option { return func(l *countingListener) { l.tap = &bytes.Buffer{} } }
+func WithTap() Option { return func(c *startConfig) { c.ln.tap = &bytes.Buffer{} } }
+
+// WithServerSecurity replaces ServerSecurity() as the schedd's security
+// config. Its SessionCache, if set, is where MintNegotiatorCapability
+// registers sessions.
+func WithServerSecurity(sec *security.SecurityConfig) Option {
+	return func(c *startConfig) { c.sec = sec }
+}
 
 // countingListener wraps a net.Listener to count accepted connections (so tests
 // can prove warm-socket reuse) and optionally tee the bytes read from each
@@ -201,13 +219,16 @@ func Start(ctx context.Context, rounds [][]Group, opts ...Option) (*LoopbackSche
 	if err != nil {
 		return nil, err
 	}
-	ln := &countingListener{Listener: base}
+	cfg := &startConfig{ln: &countingListener{Listener: base}, sec: ServerSecurity()}
 	for _, o := range opts {
-		o(ln)
+		o(cfg)
 	}
+	ln := cfg.ln
 	l := &LoopbackSchedd{
-		srv:    cedarserver.New(ServerSecurity()),
+		srv:    cedarserver.New(cfg.sec),
 		ln:     ln,
+		sec:    cfg.sec,
+		start:  time.Now(),
 		rounds: rounds,
 	}
 	l.srv.Handle(commands.NEGOTIATE, l.handle)
@@ -237,6 +258,44 @@ func (l *LoopbackSchedd) TraceContexts() []rpctrace.TraceContext {
 
 // Addr is the schedd's dial address ("127.0.0.1:port").
 func (l *LoopbackSchedd) Addr() string { return l.ln.Addr().String() }
+
+// NewIncarnation advances the startup time stamped into capabilities minted
+// afterwards, as a restarted schedd's would differ. The server keeps its open
+// sockets and sessions.
+func (l *LoopbackSchedd) NewIncarnation() {
+	l.mu.Lock()
+	l.start = l.start.Add(time.Second)
+	l.mu.Unlock()
+}
+
+// MintNegotiatorCapability mints the security session a schedd publishes in
+// its submitter ads for the negotiator, as Scheduler::SetupNegotiatorSession
+// does (schedd.cpp): id "<addr>#<startup time>#<sequence>", valid for
+// NEGOTIATE only, authenticating its holder as
+// security.NegotiatorSideMatchSessionFQU. It returns the capability (the
+// submitter ad's Capability). The session lives in the schedd's session cache
+// (WithServerSecurity's SessionCache, else cedar's global cache).
+func (l *LoopbackSchedd) MintNegotiatorCapability(lifetime time.Duration) (string, error) {
+	l.mu.Lock()
+	start := l.start
+	l.mu.Unlock()
+	cache := l.sec.SessionCache
+	if cache == nil {
+		cache = security.GetSessionCache()
+	}
+	m, err := security.MintClaimSession(cache, security.MintClaimOptions{
+		Sinful:        "<" + l.Addr() + ">",
+		Birthdate:     start.Unix(),
+		SequenceNum:   int(l.seq.Add(1)),
+		PeerFQU:       security.NegotiatorSideMatchSessionFQU,
+		ValidCommands: []int{commands.NEGOTIATE},
+		Lifetime:      lifetime,
+	})
+	if err != nil {
+		return "", err
+	}
+	return m.ClaimID(), nil
+}
 
 // Conns returns the number of connections accepted so far (each fresh dial is
 // one; warm-socket reuse across rounds does not increment it).
@@ -315,6 +374,9 @@ func (l *LoopbackSchedd) handle(ctx context.Context, c *cedarserver.Conn) error 
 		groups = l.rounds[idx]
 	}
 	rlog := &RoundLog{Owner: owner, Header: header}
+	if c.Negotiation != nil {
+		rlog.User = c.Negotiation.User
+	}
 	l.logs = append(l.logs, rlog)
 	dropAfter := l.dropAfterRound
 	l.mu.Unlock()
