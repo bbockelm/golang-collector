@@ -93,9 +93,14 @@ func (s *RemoteSource) Snapshot(ctx context.Context) (*negotiator.PoolSnapshot, 
 
 	go func() {
 		defer wg.Done()
+		// Private attributes: the submitter ad's Capability is the security
+		// session the negotiator dials the schedd on (matchmaker.cpp
+		// Matchmaker::obtainAdsFromCollector: requestPrivateAttrs on the
+		// submitter query). A collector that does not authorize the negotiator
+		// for them answers with them filtered out, not with an error.
 		tctx, span := startQuery(qctx, tableSubmitters, s.cfg.SubmitterConstraint != "", trace.SpanKindClient)
 		ads, _, err := s.collector().QueryAdsWithOptions(tctx, "Submitter", s.cfg.SubmitterConstraint,
-			&htcondor.QueryOptions{Limit: -1, Projection: []string{"*"}})
+			&htcondor.QueryOptions{Limit: -1, Projection: []string{"*"}, PrivateAttributes: true})
 		endQuery(span, len(ads), err)
 		if err != nil {
 			subErr = fmt.Errorf("query submitter ads: %w", err)
