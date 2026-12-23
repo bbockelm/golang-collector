@@ -72,6 +72,11 @@ type Config struct {
 	// JobConstraint is NEGOTIATOR_JOB_CONSTRAINT (optional), forwarded in the
 	// NEGOTIATE header and folded into the significant-attribute computation.
 	JobConstraint string
+	// StartdJobAttrs is STARTD_JOB_ATTRS + STARTD_JOB_EXPRS +
+	// SYSTEM_STARTD_JOB_ATTRS: job attributes startds copy into slot ads, which
+	// the significant-attribute computation treats as slot attributes when the
+	// policy expressions reference them unscoped.
+	StartdJobAttrs []string
 
 	// WantGlobalJobPrio is USE_GLOBAL_JOB_PRIOS (default false, matchmaker.cpp:817).
 	// When set, a schedd advertises a JobPrioArray on its submitter ad and the

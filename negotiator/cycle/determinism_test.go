@@ -166,9 +166,6 @@ func runRandomizedPreempt(t *testing.T, seed int64, compat bool) runOutcome {
 // match lists even when the pool has claimed (preemptable) slots and a
 // PREEMPTION_REQUIREMENTS policy in force.
 func TestCompatFastEqualityWithPreemption(t *testing.T) {
-	if testing.Short() {
-		t.Skip("short mode")
-	}
 	sawMatch := false
 	for iter := 0; iter < 12; iter++ {
 		seed := int64(9000 + iter)
@@ -197,9 +194,6 @@ func TestCompatFastEqualityWithPreemption(t *testing.T) {
 // random fixtures, compat (fully serial) and fast (concurrent prefetch +
 // async delivery) mode deliver IDENTICAL per-submitter ordered match lists.
 func TestCompatFastEquality(t *testing.T) {
-	if testing.Short() {
-		t.Skip("short mode")
-	}
 	for iter := 0; iter < 20; iter++ {
 		seed := int64(4000 + iter)
 		compat := runRandomized(t, seed, true)

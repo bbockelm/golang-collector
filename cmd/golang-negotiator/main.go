@@ -16,9 +16,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
-	"time"
 
 	"github.com/htcondor/cedar/commands"
 	"github.com/htcondor/cedar/security"
@@ -174,20 +172,17 @@ func run() error {
 		return err
 	}
 
-	neg, err := negotiator.New(negotiator.Config{
-		Source:           adSrc,
-		Accountant:       acct,
-		Cycle:            cyc,
-		NegotiatorName:   cycleCfg.NegotiatorName,
-		AdvertisedAddr:   negotiatorAddr(d, ln),
-		Interval:         configSeconds(cfg, "NEGOTIATOR_INTERVAL", 60*time.Second),
-		CycleDelay:       configSeconds(cfg, "NEGOTIATOR_CYCLE_DELAY", 20*time.Second),
-		MinInterval:      configSeconds(cfg, "NEGOTIATOR_MIN_INTERVAL", 5*time.Second),
-		UpdateInterval:   configSeconds(cfg, "NEGOTIATOR_UPDATE_INTERVAL", 300*time.Second),
-		CycleStatsLength: configInt(cfg, "NEGOTIATOR_CYCLE_STATS_LENGTH", 3),
-		Authorizer:       az.Authorize,
-		Logger:           d.Slog(),
-	})
+	negCfg := negotiator.Config{
+		Source:         adSrc,
+		Accountant:     acct,
+		Cycle:          cyc,
+		NegotiatorName: cycleCfg.NegotiatorName,
+		AdvertisedAddr: negotiatorAddr(d, ln),
+		Authorizer:     az.Authorize,
+		Logger:         d.Slog(),
+	}
+	negCfg.ApplyKnobs(cfg.Get)
+	neg, err := negotiator.New(negCfg)
 	if err != nil {
 		return err
 	}
@@ -324,23 +319,4 @@ func firstConfigured(cfg *config.Config, keys ...string) string {
 func configString(cfg *config.Config, key string) string {
 	v, _ := cfg.Get(key)
 	return strings.TrimSpace(v)
-}
-
-func configSeconds(cfg *config.Config, key string, def time.Duration) time.Duration {
-	if v, ok := cfg.Get(key); ok {
-		if secs, err := strconv.Atoi(strings.TrimSpace(v)); err == nil && secs > 0 {
-			return time.Duration(secs) * time.Second
-		}
-	}
-	return def
-}
-
-// configInt reads a positive integer knob, falling back to def.
-func configInt(cfg *config.Config, key string, def int) int {
-	if v, ok := cfg.Get(key); ok {
-		if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil && n > 0 {
-			return n
-		}
-	}
-	return def
 }

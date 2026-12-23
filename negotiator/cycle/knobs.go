@@ -57,6 +57,11 @@ func ConfigFromKnobs(get accountant.KnobGetter) Config {
 	if v, ok := get("NEGOTIATOR_JOB_CONSTRAINT"); ok {
 		cfg.JobConstraint = strings.TrimSpace(v)
 	}
+	for _, k := range []string{"STARTD_JOB_ATTRS", "STARTD_JOB_EXPRS", "SYSTEM_STARTD_JOB_ATTRS"} {
+		if v, ok := get(k); ok {
+			cfg.StartdJobAttrs = append(cfg.StartdJobAttrs, splitList(v)...)
+		}
+	}
 	cfg.MatchExprs = matchExprsFromKnobs(get)
 	cfg.WantGlobalJobPrio = knobBool(get, "USE_GLOBAL_JOB_PRIOS", false)
 	cfg.InformStartd = knobBool(get, "NEGOTIATOR_INFORM_STARTD", false)
@@ -84,9 +89,7 @@ func matchExprsFromKnobs(get accountant.KnobGetter) []protocol.MatchExpr {
 		return nil
 	}
 	var out []protocol.MatchExpr
-	for _, tok := range strings.FieldsFunc(raw, func(r rune) bool {
-		return r == ',' || r == ' ' || r == '\t' || r == '\n' || r == '\r'
-	}) {
+	for _, tok := range splitList(raw) {
 		name, expr := tok, ""
 		if i := strings.IndexByte(tok, '='); i >= 0 {
 			name = strings.TrimSpace(tok[:i])
@@ -103,6 +106,14 @@ func matchExprsFromKnobs(get accountant.KnobGetter) []protocol.MatchExpr {
 		out = append(out, protocol.MatchExpr{Name: name, Expr: expr})
 	}
 	return out
+}
+
+// splitList splits an HTCondor list knob on commas and whitespace, like the
+// C++ StringTokenIterator default delimiters.
+func splitList(raw string) []string {
+	return strings.FieldsFunc(raw, func(r rune) bool {
+		return r == ',' || r == ' ' || r == '\t' || r == '\n' || r == '\r'
+	})
 }
 
 // knobSeconds reads an integer-seconds knob as a duration.

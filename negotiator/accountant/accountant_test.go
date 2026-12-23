@@ -277,6 +277,40 @@ func TestCheckMatchesRebuild(t *testing.T) {
 	}
 }
 
+// A pool that does not change must leave the usage counters unchanged from one
+// cycle to the next (HTCONDOR-3904: ResourcesUsed and HierWeightedResourcesUsed
+// used to grow by the claimed-slot count every cycle).
+func TestCheckMatchesSteadyState(t *testing.T) {
+	a := newMem(t, nil)
+	base := time.Unix(3_000_000, 0)
+	a.UpdatePriorities(base)
+
+	const sub = "group_a.b.alice@pool.test"
+	slots := []*classad.ClassAd{
+		slotAd("s1@ep1", "<1:9>", "Claimed", sub, 2),
+		slotAd("s2@ep2", "<2:9>", "Claimed", sub, 1),
+	}
+	ru := func(name string) int64 {
+		v, _ := a.store.getInt(tableCustomer, name, attrResourcesUsed)
+		return v
+	}
+	for cycle := 0; cycle < 5; cycle++ {
+		now := base.Add(time.Duration(cycle) * time.Minute)
+		a.UpdatePriorities(now)
+		a.CheckMatches(slots, now)
+		if got := ru(sub); got != 2 {
+			t.Errorf("cycle %d: submitter ResourcesUsed = %d, want 2", cycle, got)
+		}
+		if got := ru("group_a.b"); got != 2 {
+			t.Errorf("cycle %d: group ResourcesUsed = %d, want 2", cycle, got)
+		}
+		almost(t, "submitter WeightedResourcesUsed", wru(a, sub), 3)
+		for _, g := range []string{"group_a.b", "group_a"} {
+			almost(t, g+" HierWeightedResourcesUsed", hier(a, g), 3)
+		}
+	}
+}
+
 // --- Group rollup + HierWeightedResourcesUsed ancestor chain -------------
 
 func TestGroupRollupHierChain(t *testing.T) {

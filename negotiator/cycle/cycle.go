@@ -153,7 +153,11 @@ func (c *Cycle) Run(ctx context.Context) (*negotiator.CycleStats, error) {
 	c.acct.CheckMatches(snap.Slots, p2)
 
 	// Significant attributes (compute_significant_attrs, matchmaker.cpp:1994).
-	sig := computeSignificantAttrs(snap.Slots, c.cfg.PreJobRank, c.cfg.PostJobRank, c.cfg.JobConstraint)
+	sig := computeSignificantAttrs(snap.Slots, sigAttrInputs{
+		Policy:         []string{c.cfg.PreemptionRequirements, c.cfg.PreemptionRank, c.cfg.PreJobRank, c.cfg.PostJobRank},
+		JobConstraint:  c.cfg.JobConstraint,
+		StartdJobAttrs: c.cfg.StartdJobAttrs,
+	})
 	stats.Phase2Duration = c.now().Sub(p2)
 
 	// Pool sizes over the UNTRIMMED slot set (matchmaker.cpp:1978-2016).

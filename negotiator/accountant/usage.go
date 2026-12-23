@@ -264,14 +264,30 @@ func (a *Accountant) CheckMatches(slotAds []*classad.ClassAd, now time.Time) {
 		a.store.deleteRecord(tableResource, name)
 	}
 
-	// Zero all WeightedResourcesUsed; usage is rebuilt from scratch below.
-	var customers []string
-	a.store.forEach(tableCustomer, func(name string, _ *record) bool {
-		customers = append(customers, name)
+	// Zero the usage counters the addMatchLocked loop below re-accumulates;
+	// otherwise ResourcesUsed and HierWeightedResourcesUsed grow by the claimed
+	// slot count every cycle (HTCONDOR-3904, Accountant.cpp:1317-1334).
+	// ResourcesUsed and HierWeightedResourcesUsed are zeroed only where present,
+	// so a record without them (no usage ever) stays out of the usage-filtered
+	// accounting ads.
+	type usageAttrs struct {
+		name    string
+		hasRU   bool
+		hasHier bool
+	}
+	var customers []usageAttrs
+	a.store.forEach(tableCustomer, func(name string, r *record) bool {
+		customers = append(customers, usageAttrs{name, r.has(attrResourcesUsed), r.has(attrHierWeightedResourcesUsed)})
 		return true
 	})
-	for _, name := range customers {
-		a.store.setFloat(tableCustomer, name, attrWeightedResourcesUsed, 0)
+	for _, c := range customers {
+		a.store.setFloat(tableCustomer, c.name, attrWeightedResourcesUsed, 0)
+		if c.hasRU {
+			a.store.setInt(tableCustomer, c.name, attrResourcesUsed, 0)
+		}
+		if c.hasHier {
+			a.store.setFloat(tableCustomer, c.name, attrHierWeightedResourcesUsed, 0)
+		}
 	}
 
 	// Zero the per-limit concurrency counts too; they are rebuilt authoritatively

@@ -450,19 +450,17 @@ func maybeStartEmbeddedNegotiator(ctx context.Context, d *daemon.Daemon, cfg *co
 		return fmt.Errorf("embedded negotiator: %w", err)
 	}
 
-	neg, err := negotiator.New(negotiator.Config{
+	negCfg := negotiator.Config{
 		Source:         adSrc,
 		Accountant:     acct,
 		Cycle:          cyc,
 		NegotiatorName: cycleCfg.NegotiatorName,
 		AdvertisedAddr: pubAddr,
-		Interval:       configSeconds(cfg, "NEGOTIATOR_INTERVAL", 60*time.Second),
-		CycleDelay:     configSeconds(cfg, "NEGOTIATOR_CYCLE_DELAY", 20*time.Second),
-		MinInterval:    configSeconds(cfg, "NEGOTIATOR_MIN_INTERVAL", 5*time.Second),
-		UpdateInterval: configSeconds(cfg, "NEGOTIATOR_UPDATE_INTERVAL", 300*time.Second),
 		Authorizer:     authorize,
 		Logger:         d.Slog(),
-	})
+	}
+	negCfg.ApplyKnobs(cfg.Get)
+	neg, err := negotiator.New(negCfg)
 	if err != nil {
 		return fmt.Errorf("embedded negotiator: %w", err)
 	}
