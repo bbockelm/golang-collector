@@ -138,18 +138,6 @@ GROUP_SORT_EXPR = ifThenElse(AccountingGroup=?="<none>",3.4e+38,ifThenElse(Group
 `,
 			gen:   hgqGen,
 			seeds: []int64{24, 25, 26},
-			// C++ negotiateWithGroup erases a submitter that is done (MM_DONE)
-			// or failed from the group's own submitter list, which it is
-			// passed by reference and which persists across allocation rounds
-			// (matchmaker.cpp:2213-2220 passes *(g->submitterAds)). Go copies
-			// the list per call (cycle/spin.go negotiateWithGroup), so in
-			// allocation rounds 2 and 3 it negotiates again with every
-			// autoregrouped submitter in <none>: same matches here, but each
-			// still-idle request is rejected twice more, and submitters with
-			// nothing left trip the END_NEGOTIATE violation below.
-			known: map[string]string{
-				"rejects": "Go re-negotiates submitters C++ dropped from the group list in later allocation rounds",
-			},
 		},
 		{
 			// Request lists fetched in batches of 4 from lists 8 deep: the

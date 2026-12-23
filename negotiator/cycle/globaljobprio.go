@@ -91,7 +91,9 @@ func atoiC(s string) int {
 // contiguous block is merged. Submitters whose ad carried no JobPrioArray
 // (hasJobPrioArray false) are never assigned a range and never consolidated. The
 // input order is otherwise preserved; the survivor of each run keeps its sorted
-// position.
+// position. Each run's range starts over from its first round's own JobPrio, so a
+// survivor whose run is shorter than in an earlier call (its other rounds already
+// left the group's list) negotiates the narrower range, as in the C++.
 func consolidateJobPrios(subs []*subState) []*subState {
 	out := subs[:0:0]
 	var prev *subState
@@ -102,15 +104,16 @@ func consolidateJobPrios(subs []*subState) []*subState {
 			continue
 		}
 		if prev != nil && prev.name == sub.name && prev.scheddAddr == sub.scheddAddr {
-			// Extend the survivor's range and drop this round.
-			if sub.jobPrioMin < prev.jobPrioMin {
-				prev.jobPrioMin = sub.jobPrioMin
+			// Extend the survivor's range by this round's JobPrio and drop it.
+			if sub.jobPrio < prev.jobPrioMin {
+				prev.jobPrioMin = sub.jobPrio
 			}
-			if sub.jobPrioMax > prev.jobPrioMax {
-				prev.jobPrioMax = sub.jobPrioMax
+			if sub.jobPrio > prev.jobPrioMax {
+				prev.jobPrioMax = sub.jobPrio
 			}
 			continue
 		}
+		sub.jobPrioMin, sub.jobPrioMax = sub.jobPrio, sub.jobPrio
 		out = append(out, sub)
 		prev = sub
 	}

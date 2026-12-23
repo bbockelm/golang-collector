@@ -79,6 +79,60 @@ func TestHGQGroupQuotas(t *testing.T) {
 	}
 }
 
+// TestHGQGroupListPersistsAcrossAllocationRounds: a submitter that a group's
+// round finished with (MM_DONE) leaves that group's list for the rest of the
+// cycle, as the C++ negotiateWithGroup erases it from *(g->submitterAds). With
+// autoregroup the root's allocation is the whole pool, so the cycle runs all
+// three allocation rounds; alice is done in group a and in the root during the
+// first, so later rounds negotiate with nobody and her unmatchable request is
+// rejected exactly twice (once per group), not once per group per round.
+func TestHGQGroupListPersistsAcrossAllocationRounds(t *testing.T) {
+	ctx := testCtx(t)
+
+	var ads []*classad.ClassAd
+	for i := 1; i <= 4; i++ {
+		name := fmt.Sprintf("ar%d@ep", i)
+		ads = append(ads, machineAd(t, name, 1), pvtAd(name, claimForSlot(name)))
+	}
+
+	// Each session that fetches a list starts the next scripted round. The
+	// first offers one matchable job and one that matches no slot; later
+	// rounds offer what is still idle, the unmatchable job.
+	unmatchable := group(t, 11, 101, 1, 1, "false")
+	rounds := [][]negtest.Group{{group(t, 10, 100, 1, 1, ""), unmatchable}}
+	for i := 0; i < 5; i++ {
+		rounds = append(rounds, []negtest.Group{unmatchable})
+	}
+	sched := startSchedd(t, ctx, rounds)
+	ads = append(ads, submitterAd("a.alice@pool", "schedd1", sched.Addr(), 2))
+
+	st := seedStore(t, ads...)
+	cf := newCountingFactory(newFactory())
+	cfg := DefaultConfig()
+	cfg.CompatMode = true
+	cfg.Group.GroupNames = []string{"a"}
+	cfg.Group.GroupQuota = map[string]float64{"a": 2}
+	cfg.Group.DefaultAutoregroup = true
+	cyc, err := New(embeddedSource(t, st), newAccountant(t), cf, cfg)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if _, err := cyc.Run(ctx); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	waitSched(t, ctx, cf, sched)
+
+	if got := totalMatches(sched); got != 1 {
+		t.Errorf("matches = %d, want 1", got)
+	}
+	if got := totalRejects(sched); got != 2 {
+		t.Errorf("rejects = %d, want 2 (group a, then the root, in allocation round 1 only)", got)
+	}
+	if got := len(sched.Logs()); got != 2 {
+		t.Errorf("negotiation rounds with alice = %d, want 2", got)
+	}
+}
+
 // TestFloorRound: a submitter below its Floor is negotiated first (up to the
 // floor) even though its priority is worse.
 func TestFloorRound(t *testing.T) {

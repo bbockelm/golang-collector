@@ -255,11 +255,11 @@ func (c *Cycle) run(ctx context.Context, tr *cycleTrace) (*negotiator.CycleStats
 	if len(groups) <= 1 {
 		// Traditional flat pool: optional floor round, then the full round.
 		if below := c.belowFloor(subs); len(below) > 0 {
-			if err := c.negotiateWithGroup(ctx, st, roundInfo{isFloor: true, quota: math.Inf(1)}, below); err != nil {
+			if _, err := c.negotiateWithGroup(ctx, st, roundInfo{isFloor: true, quota: math.Inf(1)}, below); err != nil {
 				return stats, err
 			}
 		}
-		if err := c.negotiateWithGroup(ctx, st, roundInfo{quota: math.Inf(1)}, subs); err != nil {
+		if _, err := c.negotiateWithGroup(ctx, st, roundInfo{quota: math.Inf(1)}, subs); err != nil {
 			return stats, err
 		}
 	} else {
@@ -331,6 +331,14 @@ func (c *Cycle) run(ctx context.Context, tr *cycleTrace) (*negotiator.CycleStats
 
 // negotiateGroup negotiates one group's allocation for NegotiateAllGroups: a floor
 // round for its submitters below their floors, then the group's pie.
+//
+// g.Submitters is the group's list for the whole cycle, as the C++ group
+// callback in negotiationTime passes *(g->submitterAds) by reference: the pie
+// round replaces it with the submitters it left in the list, so later
+// round-robin passes and allocation rounds negotiate only with those, and
+// NegotiateAllGroups skips a group whose list is empty (as
+// hgq_negotiate_with_all_groups does). The floor round works on its own copy
+// (findBelowFloorSubmitters) and leaves the list alone.
 func (c *Cycle) negotiateGroup(ctx context.Context, st *runState, tree, g *negotiator.GroupNode, allocation float64) error {
 	gsubs := c.wrapSubmitters(st, g.Submitters)
 	// Autoregroup: the root negotiates with no group accounting name
@@ -350,11 +358,17 @@ func (c *Cycle) negotiateGroup(ctx context.Context, st *runState, tree, g *negot
 	if below := c.belowFloor(gsubs); len(below) > 0 {
 		fri := ri
 		fri.isFloor = true
-		if err := c.negotiateWithGroup(ctx, st, fri, below); err != nil {
+		if _, err := c.negotiateWithGroup(ctx, st, fri, below); err != nil {
 			return err
 		}
 	}
-	return c.negotiateWithGroup(ctx, st, ri, gsubs)
+	left, err := c.negotiateWithGroup(ctx, st, ri, gsubs)
+	ads := make([]*classad.ClassAd, len(left))
+	for i, sub := range left {
+		ads[i] = sub.ad
+	}
+	g.Submitters = ads
+	return err
 }
 
 // wrapSubmitters returns the cycle-lived subState wrappers for ads, creating

@@ -184,6 +184,24 @@ func TestConsolidateJobPrios(t *testing.T) {
 		}
 	})
 
+	// A later call over a group list that kept only the survivor starts the
+	// range over from the survivor's own JobPrio, as the C++ reassigns
+	// JOBPRIO_MIN/MAX on each call.
+	t.Run("range restarts each call", func(t *testing.T) {
+		subs := []*subState{
+			gjpSub("alice", "<a>", 10, true, 0),
+			gjpSub("alice", "<a>", 1, true, 1),
+		}
+		out := consolidateJobPrios(subs)
+		if len(out) != 1 || out[0].jobPrioMin != 1 || out[0].jobPrioMax != 10 {
+			t.Fatalf("first call: got %d rounds, want 1 spanning [1,10]", len(out))
+		}
+		out = consolidateJobPrios(out)
+		if out[0].jobPrioMin != 10 || out[0].jobPrioMax != 10 {
+			t.Errorf("second call band = [%d,%d], want [10,10]", out[0].jobPrioMin, out[0].jobPrioMax)
+		}
+	})
+
 	// Same name, different schedd address: not the same origin, never merged.
 	t.Run("different schedd not merged", func(t *testing.T) {
 		subs := []*subState{

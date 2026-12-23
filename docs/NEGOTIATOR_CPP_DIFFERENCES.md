@@ -192,6 +192,17 @@ divergence:
   `NEGOTIATOR_PREFETCH_REQUESTS = false` a submitter gets one round per spin.
   The replay harness (`integration/negotiator_replay_test.go`, "sessions")
   requires both negotiators to hold at most one session open.
+- **A group's submitter list lasts the whole cycle.** With group quotas,
+  `negotiateWithGroup` works on the group's own list (`*(g->submitterAds)`),
+  filled once per cycle by `hgq_prepare_for_matchmaking`. Each group round
+  removes the submitters it is done with (`MM_DONE`, failed, no idle jobs, or
+  merged by the `USE_GLOBAL_JOB_PRIOS` consolidation), so later round-robin
+  passes and allocation rounds negotiate only with the rest, and a group whose
+  list is empty is skipped. With autoregroup the root's list is separate from
+  the child groups' lists. Floor rounds work on a copy. Each consolidation
+  starts a submitter's `JOBPRIO_MIN`/`JOBPRIO_MAX` range from the first ad of
+  its run, so a survivor whose other ads have left the list gets a narrower
+  range.
 - **Write-on-read.** `GetPriority`/`GetPriorityFactor` persist the value they
   compute (a fresh submitter's factor; a below-`MinPriority` real priority)
   (Accountant.cpp:320-399). The store must accept writes on read paths.

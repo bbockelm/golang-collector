@@ -104,6 +104,8 @@ type GroupNode struct {
 	Parent        *GroupNode
 	Children      []*GroupNode
 	// Submitters are the submitter ads assigned to this group this cycle.
+	// Negotiation removes each submitter the group's round is done with, so
+	// later allocation rounds of the cycle see only the rest.
 	Submitters []*classad.ClassAd
 }
 

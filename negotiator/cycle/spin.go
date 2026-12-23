@@ -48,21 +48,26 @@ type spinEnv struct {
 }
 
 // negotiateWithGroup runs one round (a group's pie, or a floor round), as a
-// negotiator.round span in a traced cycle.
-func (c *Cycle) negotiateWithGroup(ctx context.Context, st *runState, ri roundInfo, submitters []*subState) error {
+// negotiator.round span in a traced cycle. It returns the submitters still in
+// the round's list at the end, in their sorted order: the C++ negotiateWithGroup
+// takes the list by reference and erases each submitter that is done or failed,
+// as well as those dropped by filter_submitters_no_idle and
+// consolidate_globaljobprio_submitter_ads.
+func (c *Cycle) negotiateWithGroup(ctx context.Context, st *runState, ri roundInfo, submitters []*subState) ([]*subState, error) {
 	if st.tr == nil {
 		return c.spinRound(ctx, st, ri, submitters)
 	}
 	rctx, span, before := st.tr.startRound(ctx, ri, len(submitters), st.stats)
-	err := c.spinRound(rctx, st, ri, submitters)
+	left, err := c.spinRound(rctx, st, ri, submitters)
 	st.tr.endRound(span, before, st.stats, err)
-	return err
+	return left, err
 }
 
 // spinRound is the pie-spin do/while, a port of
 // Matchmaker::negotiateWithGroup (matchmaker.cpp:2434-2845) with the
 // preemption-off simplifications (ignore_submitter_limit always false).
-func (c *Cycle) spinRound(ctx context.Context, st *runState, ri roundInfo, submitters []*subState) error {
+// It does not modify submitters; it returns the submitters left in the list.
+func (c *Cycle) spinRound(ctx context.Context, st *runState, ri roundInfo, submitters []*subState) ([]*subState, error) {
 	subs := append([]*subState(nil), submitters...)
 
 	// A non-floor round divides one "pie" for this group (C++ pies counter).
@@ -85,7 +90,7 @@ func (c *Cycle) spinRound(ctx context.Context, st *runState, ri roundInfo, submi
 			}
 			st.stats.SubmittersOutOfTime += len(subs)
 			st.stats.ScheddsOutOfTime += len(outSchedds)
-			return err
+			return subs, err
 		}
 		spin++
 		st.stats.PieSpins++
@@ -208,7 +213,7 @@ func (c *Cycle) spinRound(ctx context.Context, st *runState, ri roundInfo, submi
 			break
 		}
 	}
-	return nil
+	return subs, nil
 }
 
 // filterIdle drops submitters with no idle jobs, preserving order

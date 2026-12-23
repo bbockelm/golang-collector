@@ -251,7 +251,8 @@ immediately. Guards: skip if `now - completedLastCycle < NEGOTIATOR_CYCLE_DELAY`
    `Floor`) then main `negotiateWithGroup` over all submitters; HGQ (>1 group)
    -> `hgq_prepare_for_matchmaking` + `hgq_negotiate_with_all_groups` with a
    per-group callback (floor round then full round per group), quota base =
-   weighted (or effective) poolsize.
+   weighted (or effective) poolsize. Each group's full round removes the
+   submitters it is done with from the group's list for the rest of the cycle.
 6. **Publish**: accounting ads (`NEGOTIATOR_ADVERTISE_ACCOUNTING`, default on)
    each cycle; NegotiatorAd on its own timer. Reset timer to
    `max(cycle_delay, interval - duration)`.
