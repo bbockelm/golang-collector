@@ -39,9 +39,8 @@ INSERT_NEGOTIATOR_CYCLE_TEST_DURATION ignored test-only sleep
 NEG_SLEEP ignored test-only sleep
 NEGOTIATOR_MATCHLIST_CACHING ignored C++ match-list cache; Go rescans with a sharded matcher
 NEGOTIATOR_NUM_THREADS ignored Go shards the candidate scan itself
-NEGOTIATOR_PREFETCH_REQUESTS ignored Go always prefetches resource-request lists concurrently
-NEGOTIATOR_PREFETCH_REQUESTS_MAX_TIME ignored see NEGOTIATOR_PREFETCH_REQUESTS
-NEGOTIATOR_PREFETCH_REQUESTS_TIMEOUT ignored see NEGOTIATOR_PREFETCH_REQUESTS
+NEGOTIATOR_PREFETCH_REQUESTS_MAX_TIME ignored the prefetch is bounded by the cycle and per-submitter budgets
+NEGOTIATOR_PREFETCH_REQUESTS_TIMEOUT ignored the prefetch is bounded by the cycle and per-submitter budgets
 NEGOTIATOR_SOCKET_CACHE_SIZE ignored Go keeps one warm session per schedd
 NEGOTIATOR_USE_NONBLOCKING_STARTD_CONTACT ignored Go startd contact is already asynchronous
 PREEMPTION_RANK_STABLE ignored C++ caching hint

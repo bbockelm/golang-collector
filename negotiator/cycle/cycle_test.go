@@ -44,7 +44,7 @@ func (f *countingFactory) roundsFor(addr string) int {
 }
 
 // waitSched blocks until every round begun toward sched has fully completed.
-func waitSched(t *testing.T, ctx context.Context, cf *countingFactory, sched *negtest.LoopbackSchedd) {
+func waitSched(t testing.TB, ctx context.Context, cf *countingFactory, sched *negtest.LoopbackSchedd) {
 	t.Helper()
 	if err := sched.WaitRounds(ctx, cf.roundsFor(sched.Addr())); err != nil {
 		t.Fatalf("WaitRounds: %v", err)
