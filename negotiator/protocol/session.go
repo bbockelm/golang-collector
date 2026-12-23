@@ -89,6 +89,12 @@ type session struct {
 	// follow: the schedd would read it as a new command. The C++ negotiator
 	// skips it in this case too (ResourceRequestList::tryRetrieve).
 	peerEnded bool
+
+	// Wire bytes for WireBytes: what the round's earlier sockets exchanged (a warm
+	// socket that failed and was replaced), and the current socket's counters
+	// when it joined the round.
+	doneSent, doneRecv uint64
+	baseSent, baseRecv uint64
 }
 
 var _ negotiator.ScheddSession = (*session)(nil)
@@ -104,18 +110,52 @@ func (s *session) Begin(ctx context.Context, hdr *negotiator.NegotiateHeader) er
 	s.peerEnded = false
 
 	if wc := s.f.take(s.key); wc != nil {
-		s.conn = wc
+		s.attach(wc, false)
 		s.reused = true
 		s.progressed = false
 		if err := s.sendHeader(ctx, true); err != nil {
 			// The warm socket is dead; drop it and dial anew.
-			wc.close()
-			s.conn = nil
+			s.discard()
 			return s.dialFresh(ctx)
 		}
 		return nil
 	}
 	return s.dialFresh(ctx)
+}
+
+// attach makes wc the round's socket. A fresh socket's counters already hold its
+// handshake, which counts toward the round; a warm one's hold earlier rounds',
+// which do not.
+func (s *session) attach(wc *warmConn, fresh bool) {
+	s.conn = wc
+	s.baseSent, s.baseRecv = 0, 0
+	if !fresh {
+		s.baseSent, s.baseRecv = wc.stream.BytesSent(), wc.stream.BytesReceived()
+	}
+}
+
+// release folds the current socket's bytes into the round's and detaches it,
+// without closing it.
+func (s *session) release() *warmConn {
+	wc := s.conn
+	if wc != nil {
+		s.doneSent += wc.stream.BytesSent() - s.baseSent
+		s.doneRecv += wc.stream.BytesReceived() - s.baseRecv
+	}
+	s.conn = nil
+	return wc
+}
+
+// WireBytes reports the bytes this round has exchanged with the schedd on its
+// sockets, frame headers and a fresh socket's handshake included. It may be
+// called after End or Close.
+func (s *session) WireBytes() (sent, received uint64) {
+	sent, received = s.doneSent, s.doneRecv
+	if s.conn != nil {
+		sent += s.conn.stream.BytesSent() - s.baseSent
+		received += s.conn.stream.BytesReceived() - s.baseRecv
+	}
+	return sent, received
 }
 
 // dialFresh establishes a new authenticated, encrypted session (the NEGOTIATE
@@ -128,7 +168,7 @@ func (s *session) dialFresh(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("negotiate: dialing schedd %s: %w", s.scheddAddr, err)
 	}
-	s.conn = &warmConn{client: cl, stream: cl.GetStream()}
+	s.attach(&warmConn{client: cl, stream: cl.GetStream()}, true)
 	s.reused = false
 	s.progressed = false
 	return s.sendHeader(ctx, false)
@@ -189,10 +229,7 @@ func (s *session) FetchRequests(ctx context.Context, n int) ([]*negotiator.Reque
 	if err != nil && s.reused && !s.progressed && isDropped(err) {
 		// Warm socket died before yielding anything: re-dial once.
 		s.f.evict(s.key)
-		if s.conn != nil {
-			s.conn.close()
-			s.conn = nil
-		}
+		s.discard()
 		if derr := s.dialFresh(ctx); derr != nil {
 			return nil, derr
 		}
@@ -357,8 +394,7 @@ func (s *session) End(ctx context.Context) error {
 		return errors.New("negotiate: End on a closed session")
 	}
 	if s.peerEnded {
-		s.f.put(s.key, s.conn)
-		s.conn = nil
+		s.f.put(s.key, s.release())
 		return nil
 	}
 	m := message.NewMessageForStream(s.conn.stream)
@@ -370,8 +406,7 @@ func (s *session) End(ctx context.Context) error {
 		s.discard()
 		return fmt.Errorf("negotiate: finishing END_NEGOTIATE: %w", err)
 	}
-	s.f.put(s.key, s.conn)
-	s.conn = nil
+	s.f.put(s.key, s.release())
 	return nil
 }
 
@@ -382,9 +417,8 @@ func (s *session) Close() error {
 }
 
 func (s *session) discard() {
-	if s.conn != nil {
-		s.conn.close()
-		s.conn = nil
+	if wc := s.release(); wc != nil {
+		wc.close()
 	}
 }
 

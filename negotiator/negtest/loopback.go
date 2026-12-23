@@ -34,6 +34,7 @@ import (
 
 	"github.com/htcondor/cedar/commands"
 	"github.com/htcondor/cedar/message"
+	"github.com/htcondor/cedar/rpctrace"
 	"github.com/htcondor/cedar/security"
 	cedarserver "github.com/htcondor/cedar/server"
 )
@@ -118,6 +119,7 @@ type LoopbackSchedd struct {
 	logs           []*RoundLog
 	dropAfterRound int   // if >0, close the socket (no keepalive) once this many rounds have completed
 	completed      int64 // atomic: rounds whose END_NEGOTIATE has been processed
+	traces         []rpctrace.TraceContext
 }
 
 // Option configures a LoopbackSchedd at Start.
@@ -209,8 +211,28 @@ func Start(ctx context.Context, rounds [][]Group, opts ...Option) (*LoopbackSche
 		rounds: rounds,
 	}
 	l.srv.Handle(commands.NEGOTIATE, l.handle)
+	l.srv.TraceCommand = l.observeTrace
 	go func() { _ = l.srv.Serve(ctx, ln) }()
 	return l, nil
+}
+
+// observeTrace is the server's TraceCommand: it records the trace context each
+// command's handshake carried, and traces nothing itself.
+func (l *LoopbackSchedd) observeTrace(ctx context.Context, cmd cedarserver.TracedCommand) (context.Context, func(cedarserver.TraceResult)) {
+	if !cmd.FollowOn && cmd.Trace.IsValid() {
+		l.mu.Lock()
+		l.traces = append(l.traces, cmd.Trace)
+		l.mu.Unlock()
+	}
+	return ctx, nil
+}
+
+// TraceContexts returns the trace contexts the NEGOTIATE handshakes carried, in
+// the order they arrived. A command on a kept-alive socket carries none.
+func (l *LoopbackSchedd) TraceContexts() []rpctrace.TraceContext {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return append([]rpctrace.TraceContext(nil), l.traces...)
 }
 
 // Addr is the schedd's dial address ("127.0.0.1:port").

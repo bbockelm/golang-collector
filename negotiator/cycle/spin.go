@@ -47,10 +47,22 @@ type spinEnv struct {
 	ignoreSubmitterLimit bool
 }
 
-// negotiateWithGroup is the pie-spin do/while, a port of
+// negotiateWithGroup runs one round (a group's pie, or a floor round), as a
+// negotiator.round span in a traced cycle.
+func (c *Cycle) negotiateWithGroup(ctx context.Context, st *runState, ri roundInfo, submitters []*subState) error {
+	if st.tr == nil {
+		return c.spinRound(ctx, st, ri, submitters)
+	}
+	rctx, span, before := st.tr.startRound(ctx, ri, len(submitters), st.stats)
+	err := c.spinRound(rctx, st, ri, submitters)
+	st.tr.endRound(span, before, st.stats, err)
+	return err
+}
+
+// spinRound is the pie-spin do/while, a port of
 // Matchmaker::negotiateWithGroup (matchmaker.cpp:2434-2845) with the
 // preemption-off simplifications (ignore_submitter_limit always false).
-func (c *Cycle) negotiateWithGroup(ctx context.Context, st *runState, ri roundInfo, submitters []*subState) error {
+func (c *Cycle) spinRound(ctx context.Context, st *runState, ri roundInfo, submitters []*subState) error {
 	subs := append([]*subState(nil), submitters...)
 
 	// A non-floor round divides one "pie" for this group (C++ pies counter).
@@ -65,6 +77,7 @@ func (c *Cycle) negotiateWithGroup(ctx context.Context, st *runState, ri roundIn
 			// the submitters/schedds that ran out of time.
 			outSchedds := make(map[string]struct{}, len(subs))
 			for _, sub := range subs {
+				sub.tr.note(resultCycleCancelled)
 				c.endRound(sub, true)
 				if sub.scheddName != "" {
 					outSchedds[sub.scheddName] = struct{}{}
@@ -127,6 +140,8 @@ func (c *Cycle) negotiateWithGroup(ctx context.Context, st *runState, ri roundIn
 			break
 		}
 
+		sctx, sspan, before := st.tr.startSpin(ctx, spin, len(subs), env.pieLeft, st.view.Len(), st.stats)
+
 		if spin == 1 {
 			p3 := c.now()
 			c.sortSubmitters(subs, env)
@@ -141,7 +156,7 @@ func (c *Cycle) negotiateWithGroup(ctx context.Context, st *runState, ri roundIn
 
 		// Prefetch this spin's sessions + first request batches (:2561).
 		pf := c.now()
-		c.prefetchSpin(ctx, st, subs)
+		c.prefetchSpin(sctx, st, subs)
 		st.stats.PrefetchDuration += c.now().Sub(pf)
 
 		pieLeftOrig := env.pieLeft
@@ -154,6 +169,11 @@ func (c *Cycle) negotiateWithGroup(ctx context.Context, st *runState, ri roundIn
 			if halted || ctx.Err() != nil {
 				// The round was halted; the remaining prefetched sessions
 				// still need a clean END_NEGOTIATE.
+				if halted {
+					sub.tr.note(resultGroupQuotaMet)
+				} else {
+					sub.tr.note(resultCycleCancelled)
+				}
 				c.endRound(sub, false)
 				next = append(next, sub)
 				continue
@@ -162,11 +182,12 @@ func (c *Cycle) negotiateWithGroup(ctx context.Context, st *runState, ri roundIn
 			// Suppressed on spin 1 with preemption on (ignore_submitter_limit).
 			if !env.ignoreSubmitterLimit && ri.name != "" && c.acct.GetWeightedResourcesUsed(ri.name) >= ri.quota {
 				halted = true
+				sub.tr.note(resultGroupQuotaMet)
 				c.endRound(sub, false)
 				next = append(next, sub)
 				continue
 			}
-			switch c.negotiateOne(ctx, st, ri, sub, env) {
+			switch c.negotiateOne(sctx, st, ri, sub, env) {
 			case mmResume:
 				next = append(next, sub)
 			case mmError:
@@ -178,6 +199,7 @@ func (c *Cycle) negotiateWithGroup(ctx context.Context, st *runState, ri roundIn
 		}
 		subs = next
 		st.stats.Phase4Duration += c.now().Sub(p4)
+		st.tr.endSpin(sspan, before, env.pieLeft, st.stats)
 
 		// Continue while progress was made and work remains; floor rounds
 		// never spin more than once (:2831-2834).
@@ -369,27 +391,45 @@ func (c *Cycle) negotiateOne(ctx context.Context, st *runState, ri roundInfo, su
 	remainingSubmitter := c.cfg.MaxTimePerSubmitter - sub.timeUsed
 
 	var result mmResult
+	skip := ""
 	switch {
 	case sub.idleJobs <= 0:
-		result = mmDone
+		result, skip = mmDone, resultNoIdle
 	case remainingSubmitter <= 0:
-		result = mmDone // out of per-submitter time (:2736-2744)
+		result, skip = mmDone, resultSubmitterTime // out of per-submitter time (:2736-2744)
 	case remainingCycle <= 0:
-		result = mmDone // out of cycle time (:2754-2758)
+		result, skip = mmDone, resultCycleTime // out of cycle time (:2754-2758)
 	case env.spin > 1 && (limit < st.minSlotWeight || env.pieLeft < st.minSlotWeight):
-		result = mmResume // skip to the next spin (:2759-2763)
+		result, skip = mmResume, resultUnderWeight // skip to the next spin (:2759-2763)
 	case headroom <= 0 || headroom < st.minSlotWeight:
-		result = mmDone // ceiling exhausted (:2764-2768)
+		result, skip = mmDone, resultCeiling // ceiling exhausted (:2764-2768)
 	default:
+		st.tr.noteNegotiated()
 		deadline := now.Add(minDuration(c.cfg.MaxTimePerSpin, minDuration(remainingCycle, remainingSubmitter)))
 		result = c.negotiateSubmitter(ctx, st, ri, sub, env, prio, limit, limitUnclaimed, headroom, deadline)
 		sub.timeUsed += c.now().Sub(now)
 	}
+	if skip != "" {
+		st.tr.noteSkip()
+		sub.tr.note(skip)
+	}
 
 	// The skip paths never touched the session the prefetch opened; close the
 	// round out either way.
+	sub.tr.note(resultName(result))
 	c.endRound(sub, result == mmError)
 	return result
+}
+
+// resultName is a negotiation result as a negotiate span's condor.negotiator.result.
+func resultName(r mmResult) string {
+	switch r {
+	case mmDone:
+		return resultDone
+	case mmResume:
+		return resultResume
+	}
+	return resultError
 }
 
 func minDuration(a, b time.Duration) time.Duration {
@@ -420,6 +460,10 @@ func (c *Cycle) negotiateSubmitter(ctx context.Context, st *runState, ri roundIn
 	}
 	if !sub.sessOpen {
 		return mmError
+	}
+	if sub.tr != nil {
+		sub.tr.negotiated = true
+		sub.tr.limit = submitterLimit
 	}
 
 	// The per-negotiation deadline governs the spine's own blocking calls
@@ -474,11 +518,13 @@ func (c *Cycle) negotiateSubmitter(ctx context.Context, st *runState, ri roundIn
 			}
 			if req == nil {
 				// Out of requests: round over (:4235-4248).
-				c.endRound(sub, false)
+				result := mmDone
 				if limitUsed >= submitterLimit || limitedBySubmitterLimit {
-					return mmResume
+					result = mmResume
 				}
-				return mmDone
+				sub.tr.note(resultName(result))
+				c.endRound(sub, false)
+				return result
 			}
 			cur = req
 		}
@@ -497,7 +543,15 @@ func (c *Cycle) negotiateSubmitter(ctx context.Context, st *runState, ri roundIn
 			SubmitterName:           sub.name,
 			Concurrency:             st.limits,
 		}
+		var began time.Time
+		if sub.tr != nil {
+			began = time.Now()
+		}
 		cand, rej, err := c.mm.Match(sctx, cur, st.view, limits)
+		if sub.tr != nil {
+			sub.tr.match += time.Since(began)
+			sub.tr.considered++
+		}
 		if err != nil {
 			if sctx.Err() != nil {
 				break // deadline mid-scan -> MM_RESUME
@@ -508,6 +562,9 @@ func (c *Cycle) negotiateSubmitter(ctx context.Context, st *runState, ri roundIn
 		if cand == nil {
 			// REJECTED_WITH_REASON (:4306-4390).
 			st.stats.Rejections++
+			if sub.tr != nil {
+				sub.tr.rejections++
+			}
 			reason := "no match found"
 			if rej != nil && rej.Reason != "" {
 				reason = rej.Reason
@@ -565,6 +622,9 @@ func (c *Cycle) negotiateSubmitter(ctx context.Context, st *runState, ri roundIn
 		}
 		st.view.Consume(cand.ScanIndex)
 		st.stats.Matches++
+		if sub.tr != nil {
+			sub.tr.matches++
+		}
 		limitUsed += cost
 		// Only unclaimed (NO_PREEMPTION) matches count against the unclaimed
 		// accumulator (matchmaker.cpp:4502: `if (remoteUser == "")`).
@@ -577,6 +637,7 @@ func (c *Cycle) negotiateSubmitter(ctx context.Context, st *runState, ri roundIn
 
 	// Broke out on a limit/deadline: round over, resume next spin
 	// (:4508-4512).
+	sub.tr.note(resultResume)
 	c.endRound(sub, false)
 	return mmResume
 }
@@ -610,9 +671,20 @@ func (c *Cycle) nextRequest(ctx context.Context, sub *subState, rejectedACs map[
 			err  error
 		)
 		sess := sub.sess
-		sub.run(func() {
-			reqs, err = sess.FetchRequests(ctx, c.cfg.RequestListSize)
-		})
+		if tr := sub.tr; tr != nil {
+			fctx := tr.fetchContext(ctx)
+			began := time.Now()
+			sub.run(func() {
+				reqs, err = sess.FetchRequests(fctx, c.cfg.RequestListSize)
+			})
+			tr.fetch += time.Since(began)
+			tr.fetches++
+			tr.fetched += len(reqs)
+		} else {
+			sub.run(func() {
+				reqs, err = sess.FetchRequests(ctx, c.cfg.RequestListSize)
+			})
+		}
 		if err != nil {
 			sub.setErr(err)
 			return nil, err
