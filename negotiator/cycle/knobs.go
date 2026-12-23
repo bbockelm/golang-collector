@@ -37,6 +37,13 @@ func ConfigFromKnobs(get accountant.KnobGetter) Config {
 		cfg.MaxTimePerSpin = d
 	}
 	cfg.CompatMode = knobBool(get, "NEGOTIATOR_GO_COMPAT_MODE", false)
+	// NEGOTIATOR_OTEL_MAX_CYCLE_SPANS: 0 (or less) keeps only the phase spans.
+	if v, ok := knobInt(get, "NEGOTIATOR_OTEL_MAX_CYCLE_SPANS"); ok {
+		if v <= 0 {
+			v = -1
+		}
+		cfg.TraceMaxSpans = v
+	}
 	if v, ok := get("NEGOTIATOR_PRE_JOB_RANK"); ok {
 		cfg.PreJobRank = strings.TrimSpace(v)
 	}

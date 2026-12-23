@@ -29,6 +29,7 @@ import (
 	"github.com/bbockelm/golang-collector/negotiator/accountant"
 	"github.com/bbockelm/golang-collector/negotiator/matchmaker"
 	"github.com/bbockelm/golang-collector/negotiator/protocol"
+	"github.com/bbockelm/golang-collector/tracing"
 )
 
 // Cycle runs negotiation cycles. It implements negotiator.Cycle.
@@ -107,6 +108,9 @@ type runState struct {
 
 	stats *negotiator.CycleStats
 
+	// tr is the cycle's trace state; nil when the cycle is not traced.
+	tr *cycleTrace
+
 	// subs maps submitter ads to their cycle-lived state (sessions, budgets),
 	// shared between the floor round and the main round.
 	subs map[*classad.ClassAd]*subState
@@ -127,8 +131,16 @@ type runState struct {
 	autoregroup bool
 }
 
-// Run executes one negotiation cycle (design doc 4.1).
+// Run executes one negotiation cycle (design doc 4.1), as a negotiator.cycle span
+// when tracing is on (see trace.go).
 func (c *Cycle) Run(ctx context.Context) (*negotiator.CycleStats, error) {
+	ctx, span, tr := startCycle(ctx, c.cfg)
+	stats, err := c.run(ctx, tr)
+	tr.finish(span, stats, err)
+	return stats, err
+}
+
+func (c *Cycle) run(ctx context.Context, tr *cycleTrace) (*negotiator.CycleStats, error) {
 	start := c.now()
 	cpuStart := processCPUTime()
 	stats := newStats(start)
@@ -139,7 +151,9 @@ func (c *Cycle) Run(ctx context.Context) (*negotiator.CycleStats, error) {
 	defer cancel()
 
 	// ---- Phase 1: obtain ads.
-	snap, err := c.src.Snapshot(ctx)
+	sctx, span := tr.startPhase(ctx, SpanSnapshot)
+	snap, err := c.src.Snapshot(sctx)
+	tr.endSnapshot(span, snap, err)
 	if err != nil {
 		return stats, fmt.Errorf("cycle: snapshot: %w", err)
 	}
@@ -149,15 +163,21 @@ func (c *Cycle) Run(ctx context.Context) (*negotiator.CycleStats, error) {
 
 	// ---- Phase 2: accounting.
 	p2 := c.now()
+	_, span = tr.startPhase(ctx, SpanUpdatePriorities)
 	c.acct.UpdatePriorities(p2)
+	span.End()
+	_, span = tr.startPhase(ctx, SpanCheckMatches)
 	c.acct.CheckMatches(snap.Slots, p2)
+	tr.endCount(span, tracing.AttrNegSlots, len(snap.Slots))
 
 	// Significant attributes (compute_significant_attrs, matchmaker.cpp:1994).
+	_, span = tr.startPhase(ctx, SpanSignificantAttrs)
 	sig := computeSignificantAttrs(snap.Slots, sigAttrInputs{
 		Policy:         []string{c.cfg.PreemptionRequirements, c.cfg.PreemptionRank, c.cfg.PreJobRank, c.cfg.PostJobRank},
 		JobConstraint:  c.cfg.JobConstraint,
 		StartdJobAttrs: c.cfg.StartdJobAttrs,
 	})
+	tr.endSignificantAttrs(span, sig)
 	stats.Phase2Duration = c.now().Sub(p2)
 
 	// Pool sizes over the UNTRIMMED slot set (matchmaker.cpp:1978-2016).
@@ -211,6 +231,7 @@ func (c *Cycle) Run(ctx context.Context) (*negotiator.CycleStats, error) {
 		stats:          stats,
 		subs:           make(map[*classad.ClassAd]*subState, len(submitters)),
 		limits:         c.newConcurrencyTracker(),
+		tr:             tr,
 	}
 	if c.cfg.WantGlobalJobPrio {
 		st.idleCounted = make(map[string]struct{}, len(submitters))
@@ -223,6 +244,7 @@ func (c *Cycle) Run(ctx context.Context) (*negotiator.CycleStats, error) {
 		return stats, fmt.Errorf("cycle: group tree: %w", err)
 	}
 	groups := accountant.BreadthFirst(tree)
+	tr.setGroups(groups)
 
 	subs := c.wrapSubmitters(st, submitters)
 
@@ -246,37 +268,26 @@ func (c *Cycle) Run(ctx context.Context) (*negotiator.CycleStats, error) {
 			totalQuota = float64(effectivePoolsize)
 		}
 		usage := c.acct.GetWeightedResourcesUsed
+		_, span = tr.startPhase(ctx, SpanGroupQuota)
 		accountant.PrepareForMatchmaking(tree, submitters, totalQuota, c.cfg.Group, usage)
+		tr.endGroupQuota(span, len(submitters), totalQuota)
 
+		gctx, gspan := tr.startGroups(ctx)
 		cb := func(g *negotiator.GroupNode, allocation float64) error {
-			gsubs := c.wrapSubmitters(st, g.Submitters)
-			// Autoregroup: the root negotiates with no group accounting name
-			// (matchmaker.cpp:2084-2086).
-			name := g.Name
-			autoregroupRoot := false
-			if st.autoregroup && g == tree {
-				name = ""
-				autoregroupRoot = true
+			if tr == nil {
+				return c.negotiateGroup(ctx, st, tree, g, allocation)
 			}
-			ri := roundInfo{
-				name:            name,
-				node:            g,
-				quota:           allocation,
-				autoregroupRoot: autoregroupRoot,
-			}
-			if below := c.belowFloor(gsubs); len(below) > 0 {
-				fri := ri
-				fri.isFloor = true
-				if err := c.negotiateWithGroup(ctx, st, fri, below); err != nil {
-					return err
-				}
-			}
-			return c.negotiateWithGroup(ctx, st, ri, gsubs)
+			began := time.Now()
+			err := c.negotiateGroup(gctx, st, tree, g, allocation)
+			tr.groupRound(time.Since(began))
+			return err
 		}
 		// Persist per-group rr_time across cycles when the accountant supports
 		// it (the concrete accountant does; a wrapping test stub may not).
 		rrt, _ := c.acct.(accountant.RRTimeStore)
-		if err := accountant.NegotiateAllGroups(tree, totalQuota, c.cfg.Group, usage, rrt, cb); err != nil {
+		err := accountant.NegotiateAllGroups(tree, totalQuota, c.cfg.Group, usage, rrt, cb)
+		tr.endGroups(gspan, err)
+		if err != nil {
 			return stats, err
 		}
 	}
@@ -288,7 +299,10 @@ func (c *Cycle) Run(ctx context.Context) (*negotiator.CycleStats, error) {
 	// ---- Publish accounting ads.
 	if !c.cfg.DisableAccountingAds {
 		ads := c.acct.AccountingAds(c.cfg.NegotiatorName, c.now())
-		if err := c.src.PublishAccountingAds(ctx, ads); err != nil && ctx.Err() == nil {
+		pctx, span := tr.startPhase(ctx, SpanPublish)
+		err := c.src.PublishAccountingAds(pctx, ads)
+		tr.endPublish(span, len(ads), err)
+		if err != nil && ctx.Err() == nil {
 			return stats, fmt.Errorf("cycle: publishing accounting ads: %w", err)
 		}
 	}
@@ -309,6 +323,34 @@ func (c *Cycle) Run(ctx context.Context) (*negotiator.CycleStats, error) {
 	stats.End = c.now()
 	stats.CpuTime = processCPUTime() - cpuStart
 	return stats, nil
+}
+
+// negotiateGroup negotiates one group's allocation for NegotiateAllGroups: a floor
+// round for its submitters below their floors, then the group's pie.
+func (c *Cycle) negotiateGroup(ctx context.Context, st *runState, tree, g *negotiator.GroupNode, allocation float64) error {
+	gsubs := c.wrapSubmitters(st, g.Submitters)
+	// Autoregroup: the root negotiates with no group accounting name
+	// (matchmaker.cpp:2084-2086).
+	name := g.Name
+	autoregroupRoot := false
+	if st.autoregroup && g == tree {
+		name = ""
+		autoregroupRoot = true
+	}
+	ri := roundInfo{
+		name:            name,
+		node:            g,
+		quota:           allocation,
+		autoregroupRoot: autoregroupRoot,
+	}
+	if below := c.belowFloor(gsubs); len(below) > 0 {
+		fri := ri
+		fri.isFloor = true
+		if err := c.negotiateWithGroup(ctx, st, fri, below); err != nil {
+			return err
+		}
+	}
+	return c.negotiateWithGroup(ctx, st, ri, gsubs)
 }
 
 // wrapSubmitters returns the cycle-lived subState wrappers for ads, creating

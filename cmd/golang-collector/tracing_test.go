@@ -9,6 +9,7 @@ import (
 	"github.com/htcondor/golang-htcondor/config"
 	"github.com/htcondor/golang-htcondor/logging"
 
+	"github.com/bbockelm/golang-collector/negotiator/cycle"
 	"github.com/bbockelm/golang-collector/tracing/cedarhook"
 )
 
@@ -105,5 +106,37 @@ func TestStartTracingOffInstallsNoHook(t *testing.T) {
 	stop()
 	if hook != nil {
 		t.Error("an unusable hook knob returned a hook")
+	}
+}
+
+// TestTracingConfigEmbeddedNegotiator checks that with NEGOTIATOR_EMBEDDED the
+// collector's exporter samples the negotiator's cycle roots at
+// NEGOTIATOR_OTEL_SAMPLE_RATIO (default every cycle), and its own roots at
+// COLLECTOR_OTEL_SAMPLE_RATIO.
+func TestTracingConfigEmbeddedNegotiator(t *testing.T) {
+	cfg := config.NewEmpty()
+	cfg.Set("COLLECTOR_OTEL_ENDPOINT", "http://otel.example:4318")
+	tc, _, err := tracingConfig(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tc.SampleRatio != 0 || tc.RootSampleRatios != nil {
+		t.Errorf("no embedded negotiator: ratio %v, roots %v", tc.SampleRatio, tc.RootSampleRatios)
+	}
+	cfg.Set("NEGOTIATOR_EMBEDDED", "true")
+	tc, _, err = tracingConfig(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := tc.RootSampleRatios[cycle.SpanCycle]; got != cycle.DefaultTraceSampleRatio {
+		t.Errorf("cycle ratio = %v, want %v", got, cycle.DefaultTraceSampleRatio)
+	}
+	cfg.Set("NEGOTIATOR_OTEL_SAMPLE_RATIO", "0.2")
+	if tc, _, _ := tracingConfig(cfg); tc.RootSampleRatios[cycle.SpanCycle] != 0.2 {
+		t.Errorf("cycle ratio = %v, want 0.2", tc.RootSampleRatios[cycle.SpanCycle])
+	}
+	cfg.Set("NEGOTIATOR_OTEL_SAMPLE_RATIO", "2")
+	if _, _, err := tracingConfig(cfg); err == nil {
+		t.Error("a bad cycle ratio was accepted")
 	}
 }

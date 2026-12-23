@@ -32,6 +32,7 @@ import (
 	"github.com/bbockelm/golang-collector/negotiator/cycle"
 	"github.com/bbockelm/golang-collector/negotiator/protocol"
 	"github.com/bbockelm/golang-collector/negotiator/source"
+	"github.com/bbockelm/golang-collector/tracing/cedarhook"
 )
 
 // version is stamped at build time via `-ldflags "-X main.version=..."` (see the
@@ -76,6 +77,13 @@ func run() error {
 	// Route cedar's security/server slog output into NegotiatorLog.
 	slog.SetDefault(d.Slog())
 
+	// Optional OpenTelemetry tracing (NEGOTIATOR_OTEL_ENDPOINT; off by default).
+	// Started after the privilege drop: its token file is read as root by
+	// re-raising, never as the condor account. Deferred first, so it runs last and
+	// exports the final cycle's spans.
+	stopTracing, traced := startTracing(cfg, log)
+	defer stopTracing()
+
 	// Command-socket listener: the shared-port endpoint inherited from
 	// condor_master if present, otherwise a plain TCP bind.
 	ln, err := d.Listener(func() (net.Listener, error) {
@@ -112,6 +120,12 @@ func run() error {
 	querySec, err := htcondor.GetSecurityConfig(d.Config(), commands.QUERY_STARTD_ADS, "CLIENT")
 	if err != nil {
 		return fmt.Errorf("building collector client security config: %w", err)
+	}
+	// With tracing on, the collector queries' and the NEGOTIATE sessions'
+	// handshakes carry the cycle's span; a Go collector or schedd joins the
+	// trace, and a C++ one ignores the attribute.
+	if traced {
+		querySec.TraceContext = cedarhook.OutgoingTraceContext
 	}
 	src, err := source.NewRemote(source.Config{
 		SlotConstraint:      configString(cfg, "NEGOTIATOR_SLOT_CONSTRAINT"),
@@ -163,6 +177,9 @@ func run() error {
 		return fmt.Errorf("building schedd client security config: %w", err)
 	}
 	sessionSec.Encryption = security.SecurityRequired
+	if traced {
+		sessionSec.TraceContext = cedarhook.OutgoingTraceContext
+	}
 
 	cycleCfg := cycle.ConfigFromKnobs(cfg.Get)
 	sf := protocol.NewFactory(sessionSec, protocol.WithNegotiatorName(cycleCfg.NegotiatorName))

@@ -68,6 +68,9 @@ type subState struct {
 
 	w *subWorker // nil in compat mode
 
+	// tr is the current round's trace; nil unless the cycle is traced.
+	tr *subTrace
+
 	mu    sync.Mutex
 	ioErr error
 }
@@ -163,7 +166,16 @@ func (w *subWorker) enqueue(f func()) { w.ops <- f }
 // and fetches its first request batch. Compat mode does this serially in
 // list order; fast mode shards by schedd address (preserving per-schedd
 // order) across a pool bounded by PrefetchWorkers.
+//
+// In a traced cycle the prefetch is a negotiator.prefetch span, and each round it
+// opens is a negotiator.negotiate span beside it, under the spin's span (ctx).
 func (c *Cycle) prefetchSpin(ctx context.Context, st *runState, subs []*subState) {
+	span := st.tr.startPrefetch(ctx)
+	c.prefetch(ctx, st, subs)
+	st.tr.endPrefetch(span, subs)
+}
+
+func (c *Cycle) prefetch(ctx context.Context, st *runState, subs []*subState) {
 	if c.cfg.CompatMode {
 		for _, sub := range subs {
 			c.beginAndFetch(ctx, st, sub)
@@ -211,6 +223,11 @@ func (c *Cycle) beginAndFetch(ctx context.Context, st *runState, sub *subState) 
 	}
 	hdr := c.headerFor(st, sub)
 
+	// In a traced cycle the round's span is on the context the session opens
+	// under, so its handshake carries the round's trace context.
+	tr := st.tr.startNegotiate(ctx, sub)
+	sctx := tr.context(ctx)
+
 	var (
 		sess      negotiator.ScheddSession
 		reqs      []*negotiator.Request
@@ -220,14 +237,30 @@ func (c *Cycle) beginAndFetch(ctx context.Context, st *runState, sub *subState) 
 		// Every round is a fresh chance: a failed END on the previous round
 		// must not poison this one (the protocol layer re-dials on Begin).
 		sub.clearErr()
+		var began time.Time
+		if tr != nil {
+			began = time.Now()
+		}
 		s := c.sf.Session(sub.name, sub.scheddName, sub.scheddAddr, sub.ad)
-		if err := s.Begin(ctx, hdr); err != nil {
+		err := s.Begin(sctx, hdr)
+		if tr != nil {
+			tr.begin = time.Since(began)
+		}
+		if err != nil {
 			sub.setErr(err)
 			_ = s.Close()
 			return
 		}
 		sess = s
-		r, err := s.FetchRequests(ctx, c.cfg.RequestListSize)
+		if tr != nil {
+			began = time.Now()
+		}
+		r, err := s.FetchRequests(sctx, c.cfg.RequestListSize)
+		if tr != nil {
+			tr.fetch += time.Since(began)
+			tr.fetches++
+			tr.fetched += len(r)
+		}
 		if err != nil {
 			sub.setErr(err)
 			return
@@ -235,6 +268,7 @@ func (c *Cycle) beginAndFetch(ctx context.Context, st *runState, sub *subState) 
 		reqs = r
 		exhausted = len(r) == 0
 	})
+	sub.tr = tr
 
 	if sess != nil {
 		sub.sess = sess
@@ -380,15 +414,32 @@ func (c *Cycle) endRound(sub *subState, broken bool) {
 	sub.sessOpen = false
 	sub.queue = nil
 	sub.exhausted = false
+	tr := sub.tr
+	sub.tr = nil
+	if tr != nil {
+		tr.ct.absorb(tr)
+	}
 	sub.runAsync(func() {
 		if broken || sub.err() != nil {
 			_ = sess.Close()
+			if tr != nil {
+				if tr.result != resultCycleCancelled {
+					tr.result = resultError
+				}
+				tr.readBytes(sess)
+				tr.finish(sub.err())
+			}
 			return
 		}
 		ectx, cancel := context.WithTimeout(context.Background(), endTimeout)
 		defer cancel()
-		if err := sess.End(ectx); err != nil {
+		err := sess.End(ectx)
+		if err != nil {
 			sub.setErr(err)
+		}
+		if tr != nil {
+			tr.readBytes(sess)
+			tr.finish(err)
 		}
 	})
 }

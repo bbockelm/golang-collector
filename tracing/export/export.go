@@ -42,6 +42,9 @@ type Config struct {
 	// recorded, in [0,1]. A request that arrives with a trace context follows its
 	// caller's decision instead. 0, the default, never starts a trace.
 	SampleRatio float64
+	// RootSampleRatios overrides SampleRatio for root spans by name: the embedded
+	// negotiator's cycles, which are roots, are sampled at their own ratio.
+	RootSampleRatios map[string]float64
 	// ServiceName overrides the service.name resource attribute; empty is ServiceName.
 	ServiceName string
 	// ServiceVersion is the service.version resource attribute; empty omits it.
@@ -94,15 +97,39 @@ func ResolveEndpoint(endpoint string) (string, error) {
 // outside; a flush runs at most once per COLLECTOR_BATCH_WINDOW_MS, which bounds what
 // it adds.
 func Sampler(ratio float64) sdktrace.Sampler {
-	if ratio <= 0 {
-		return sdktrace.ParentBased(linkedRoot{sdktrace.NeverSample()})
+	return SamplerWithRoots(ratio, nil)
+}
+
+// SamplerWithRoots is Sampler with a ratio of its own for each root span named in
+// roots. A root that links to a sampled span is still always recorded.
+func SamplerWithRoots(ratio float64, roots map[string]float64) sdktrace.Sampler {
+	lr := linkedRoot{base: ratioSampler(ratio)}
+	if len(roots) > 0 {
+		lr.named = make(map[string]sdktrace.Sampler, len(roots))
+		for name, r := range roots {
+			lr.named[name] = ratioSampler(r)
+		}
 	}
-	return sdktrace.ParentBased(linkedRoot{sdktrace.TraceIDRatioBased(ratio)})
+	return sdktrace.ParentBased(lr)
+}
+
+func ratioSampler(ratio float64) sdktrace.Sampler {
+	switch {
+	case ratio <= 0:
+		return sdktrace.NeverSample()
+	case ratio >= 1:
+		return sdktrace.AlwaysSample()
+	}
+	return sdktrace.TraceIDRatioBased(ratio)
 }
 
 // linkedRoot is the root sampler under ParentBased: it records a root that links to a
-// sampled span, and leaves every other root to base.
-type linkedRoot struct{ base sdktrace.Sampler }
+// sampled span, leaves a root named in named to that sampler, and every other root
+// to base.
+type linkedRoot struct {
+	base  sdktrace.Sampler
+	named map[string]sdktrace.Sampler
+}
 
 func (s linkedRoot) ShouldSample(p sdktrace.SamplingParameters) sdktrace.SamplingResult {
 	for _, l := range p.Links {
@@ -112,6 +139,9 @@ func (s linkedRoot) ShouldSample(p sdktrace.SamplingParameters) sdktrace.Samplin
 				Tracestate: trace.SpanContextFromContext(p.ParentContext).TraceState(),
 			}
 		}
+	}
+	if n, ok := s.named[p.Name]; ok {
+		return n.ShouldSample(p)
 	}
 	return s.base.ShouldSample(p)
 }
@@ -128,8 +158,13 @@ func Start(ctx context.Context, cfg Config) (*Provider, error) {
 	if strings.TrimSpace(cfg.Endpoint) == "" {
 		return nil, errors.New("tracing: no endpoint")
 	}
-	if cfg.SampleRatio < 0 || cfg.SampleRatio > 1 || cfg.SampleRatio != cfg.SampleRatio {
+	if !validRatio(cfg.SampleRatio) {
 		return nil, fmt.Errorf("tracing: sample ratio %v is outside [0,1]", cfg.SampleRatio)
+	}
+	for name, r := range cfg.RootSampleRatios {
+		if !validRatio(r) {
+			return nil, fmt.Errorf("tracing: sample ratio %v for %s is outside [0,1]", r, name)
+		}
 	}
 	tracesURL, err := ResolveEndpoint(cfg.Endpoint)
 	if err != nil {
@@ -151,7 +186,7 @@ func Start(ctx context.Context, cfg Config) (*Provider, error) {
 	tp := sdktrace.NewTracerProvider(
 		sdktrace.WithBatcher(exp),
 		sdktrace.WithResource(res),
-		sdktrace.WithSampler(Sampler(cfg.SampleRatio)),
+		sdktrace.WithSampler(SamplerWithRoots(cfg.SampleRatio, cfg.RootSampleRatios)),
 	)
 	if cfg.OnError != nil {
 		otel.SetErrorHandler(otel.ErrorHandlerFunc(cfg.OnError))
@@ -163,6 +198,8 @@ func Start(ctx context.Context, cfg Config) (*Provider, error) {
 	tracing.SetEnabled(true)
 	return &Provider{tp: tp, TracesURL: tracesURL}, nil
 }
+
+func validRatio(r float64) bool { return r >= 0 && r <= 1 }
 
 // resourceAttrs is the resource the collector's spans are reported under.
 func resourceAttrs(cfg Config) []attribute.KeyValue {

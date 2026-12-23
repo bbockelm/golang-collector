@@ -38,6 +38,12 @@ type Config struct {
 	// (default GOMAXPROCS). Ignored in compat mode.
 	PrefetchWorkers int
 
+	// TraceMaxSpans is NEGOTIATOR_OTEL_MAX_CYCLE_SPANS: how many round, spin,
+	// prefetch and negotiate spans a traced cycle records (default
+	// DefaultTraceMaxSpans). Negative records none of them, only the cycle's
+	// phase spans.
+	TraceMaxSpans int
+
 	// PreJobRank / PostJobRank are NEGOTIATOR_PRE_JOB_RANK /
 	// NEGOTIATOR_POST_JOB_RANK, passed through to the matchmaker.
 	PreJobRank  string

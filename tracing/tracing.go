@@ -1,7 +1,8 @@
-// Package tracing holds the collector's span helpers. It depends only on the
-// OpenTelemetry API: the SDK, the OTLP exporter and the configuration live in
-// tracing/export, which a binary imports when it turns tracing on, so a program
-// embedding the collector library does not link an exporter it never starts.
+// Package tracing holds the collector's and the negotiator's span helpers. It
+// depends only on the OpenTelemetry API: the SDK, the OTLP exporter and the
+// configuration live in tracing/export, which a binary imports when it turns
+// tracing on, so a program embedding the collector library does not link an
+// exporter it never starts.
 //
 // Tracing is off until a TracerProvider is installed and SetEnabled(true) is
 // called (export.Start does both). Off, Start returns the caller's context and a

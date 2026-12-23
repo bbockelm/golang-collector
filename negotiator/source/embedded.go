@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/PelicanPlatform/classad/classad"
+	"go.opentelemetry.io/otel/trace"
 
 	"github.com/bbockelm/golang-collector/negotiator"
 	"github.com/bbockelm/golang-collector/store"
@@ -56,53 +57,67 @@ func (s *EmbeddedSource) Snapshot(ctx context.Context) (*negotiator.PoolSnapshot
 	// Slots: query (with slot constraint pushed to the store) + per-slot fixup.
 	go func() {
 		defer wg.Done()
-		ads, err := s.store.Query(ctx, store.StartdAd, s.slotConstraint, 0)
+		qctx, span := startQuery(ctx, tableSlots, s.slotConstraint != "", trace.SpanKindInternal)
+		ads, err := s.store.Query(qctx, store.StartdAd, s.slotConstraint, 0)
 		if err != nil {
 			errs[0] = err
+			endQuery(span, 0, err)
 			return
 		}
 		for ad := range ads {
 			if ctx.Err() != nil {
+				endQuery(span, len(slots), ctx.Err())
 				return
 			}
 			FixupSlot(ad, s.defaultWeight)
 			slots = append(slots, ad)
 		}
+		endQuery(span, len(slots), nil)
 	}()
 
 	// Submitters: query (with submitter constraint) + filter.
 	go func() {
 		defer wg.Done()
-		ads, err := s.store.Query(ctx, store.SubmitterAd, s.subConstraint, 0)
+		qctx, span := startQuery(ctx, tableSubmitters, s.subConstraint != "", trace.SpanKindInternal)
+		ads, err := s.store.Query(qctx, store.SubmitterAd, s.subConstraint, 0)
 		if err != nil {
 			errs[1] = err
+			endQuery(span, 0, err)
 			return
 		}
+		n := 0
 		for ad := range ads {
 			if ctx.Err() != nil {
+				endQuery(span, n, ctx.Err())
 				return
 			}
+			n++
 			if KeepSubmitter(ad) {
 				subs = append(subs, ad)
 			}
 		}
+		endQuery(span, n, nil)
 	}()
 
 	// Private ads: build the claim-id map (never republished).
 	go func() {
 		defer wg.Done()
-		ads, err := s.store.Query(ctx, store.StartdPvtAd, "", 0)
+		qctx, span := startQuery(ctx, tablePrivate, false, trace.SpanKindInternal)
+		ads, err := s.store.Query(qctx, store.StartdPvtAd, "", 0)
 		if err != nil {
 			errs[2] = err
+			endQuery(span, 0, err)
 			return
 		}
 		var pvt []*classad.ClassAd
 		for ad := range ads {
 			if ctx.Err() != nil {
+				endQuery(span, len(pvt), ctx.Err())
 				return
 			}
 			pvt = append(pvt, ad)
 		}
+		endQuery(span, len(pvt), nil)
 		claimIDs = BuildClaimIDs(pvt)
 	}()
 

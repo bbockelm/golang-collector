@@ -13,8 +13,10 @@ import (
 	"github.com/htcondor/cedar/commands"
 	"github.com/htcondor/cedar/message"
 	htcondor "github.com/htcondor/golang-htcondor"
+	"go.opentelemetry.io/otel/trace"
 
 	"github.com/bbockelm/golang-collector/negotiator"
+	"github.com/bbockelm/golang-collector/tracing"
 )
 
 // RemoteSource is a negotiator.AdSource that queries a collector over CEDAR,
@@ -75,8 +77,10 @@ func (s *RemoteSource) Snapshot(ctx context.Context) (*negotiator.PoolSnapshot, 
 		// Limit:-1 (unlimited) + Projection:["*"] reproduces the wire request of
 		// the deprecated QueryAdsWithProjection(...,nil) exactly (no
 		// ProjectionAttributes, no LimitResults).
-		ads, _, err := s.collector().QueryAdsWithOptions(qctx, "Machine", s.cfg.SlotConstraint,
+		tctx, span := startQuery(qctx, tableSlots, s.cfg.SlotConstraint != "", trace.SpanKindClient)
+		ads, _, err := s.collector().QueryAdsWithOptions(tctx, "Machine", s.cfg.SlotConstraint,
 			&htcondor.QueryOptions{Limit: -1, Projection: []string{"*"}})
+		endQuery(span, len(ads), err)
 		if err != nil {
 			slotErr = fmt.Errorf("query machine ads: %w", err)
 			return
@@ -89,8 +93,10 @@ func (s *RemoteSource) Snapshot(ctx context.Context) (*negotiator.PoolSnapshot, 
 
 	go func() {
 		defer wg.Done()
-		ads, _, err := s.collector().QueryAdsWithOptions(qctx, "Submitter", s.cfg.SubmitterConstraint,
+		tctx, span := startQuery(qctx, tableSubmitters, s.cfg.SubmitterConstraint != "", trace.SpanKindClient)
+		ads, _, err := s.collector().QueryAdsWithOptions(tctx, "Submitter", s.cfg.SubmitterConstraint,
 			&htcondor.QueryOptions{Limit: -1, Projection: []string{"*"}})
+		endQuery(span, len(ads), err)
 		if err != nil {
 			subErr = fmt.Errorf("query submitter ads: %w", err)
 			return
@@ -106,7 +112,9 @@ func (s *RemoteSource) Snapshot(ctx context.Context) (*negotiator.PoolSnapshot, 
 
 	go func() {
 		defer wg.Done()
-		pvt, err := s.queryPrivateAds(ctx)
+		tctx, span := startQuery(ctx, tablePrivate, false, trace.SpanKindClient)
+		pvt, err := s.queryPrivateAds(tctx)
+		endQuery(span, len(pvt), err)
 		if err != nil {
 			pvtErr = fmt.Errorf("query private ads: %w", err)
 			return
@@ -143,6 +151,9 @@ func (s *RemoteSource) Snapshot(ctx context.Context) (*negotiator.PoolSnapshot, 
 // (matchmaker.cpp:3158 CondorQuery privateQuery(STARTD_PVT_AD)); the extra
 // entries are harmless because the map is only consulted for slots that already
 // survived the public constraint.
+//
+// When ctx carries a recording span, the wire bytes of the query that answered
+// go on it.
 func (s *RemoteSource) queryPrivateAds(ctx context.Context) ([]*classad.ClassAd, error) {
 	// COLLECTOR_HOST may list several collectors; try each in order and fail
 	// over on error, mirroring the C++ CollectorList (the htcondor client's
@@ -184,6 +195,14 @@ func (s *RemoteSource) queryPrivateAdsFrom(ctx context.Context, addr string) ([]
 	}
 	defer func() { _ = cl.Close() }()
 	stream := cl.GetStream()
+	if span := trace.SpanFromContext(ctx); span.IsRecording() {
+		defer func() {
+			span.SetAttributes(
+				tracing.AttrNegBytesSent.Int64(int64(stream.BytesSent())),
+				tracing.AttrNegBytesReceived.Int64(int64(stream.BytesReceived())),
+			)
+		}()
+	}
 
 	queryAd := classad.New()
 	_ = queryAd.Set("MyType", "Query")
