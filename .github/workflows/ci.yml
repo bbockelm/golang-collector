@@ -32,8 +32,8 @@ jobs:
     # comparison tests exec condor_collector; install HTCondor so both are present.
     - name: Install HTCondor
       run: |
-        wget -qO - https://research.cs.wisc.edu/htcondor/repo/keys/HTCondor-25.x-Key | sudo gpg --dearmor -o /usr/share/keyrings/htcondor-archive-keyring.gpg
-        echo "deb [arch=amd64 signed-by=/usr/share/keyrings/htcondor-archive-keyring.gpg] http://research.cs.wisc.edu/htcondor/repo/ubuntu/25.x $(lsb_release -cs) main" | sudo tee /etc/apt/sources.list.d/htcondor.list
+        wget -qO - https://research.cs.wisc.edu/htcondor/repo/keys/HTCondor-26.x-Key | sudo gpg --dearmor -o /usr/share/keyrings/htcondor-archive-keyring.gpg
+        echo "deb [arch=amd64 signed-by=/usr/share/keyrings/htcondor-archive-keyring.gpg] http://research.cs.wisc.edu/htcondor/repo/ubuntu/26.x $(lsb_release -cs) main" | sudo tee /etc/apt/sources.list.d/htcondor.list
         sudo apt-get update
         sudo apt-get install -y condor
 
@@ -101,8 +101,8 @@ jobs:
 
     - name: Install HTCondor
       run: |
-        wget -qO - https://research.cs.wisc.edu/htcondor/repo/keys/HTCondor-25.x-Key | sudo gpg --dearmor -o /usr/share/keyrings/htcondor-archive-keyring.gpg
-        echo "deb [arch=amd64 signed-by=/usr/share/keyrings/htcondor-archive-keyring.gpg] http://research.cs.wisc.edu/htcondor/repo/ubuntu/25.x $(lsb_release -cs) main" | sudo tee /etc/apt/sources.list.d/htcondor.list
+        wget -qO - https://research.cs.wisc.edu/htcondor/repo/keys/HTCondor-26.x-Key | sudo gpg --dearmor -o /usr/share/keyrings/htcondor-archive-keyring.gpg
+        echo "deb [arch=amd64 signed-by=/usr/share/keyrings/htcondor-archive-keyring.gpg] http://research.cs.wisc.edu/htcondor/repo/ubuntu/26.x $(lsb_release -cs) main" | sudo tee /etc/apt/sources.list.d/htcondor.list
         sudo apt-get update
         sudo apt-get install -y condor
 
