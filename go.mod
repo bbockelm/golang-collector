@@ -8,7 +8,7 @@ require (
 	github.com/PelicanPlatform/classad/db v0.55.0
 	github.com/PelicanPlatform/classad/dbrpc v0.55.0
 	github.com/bbockelm/golang-ccb v0.9.1
-	github.com/htcondor/cedar v0.7.28
+	github.com/htcondor/cedar v0.7.30
 	github.com/htcondor/golang-htcondor v0.38.0
 	github.com/prometheus/client_golang v1.25.0
 	go.opentelemetry.io/otel v1.48.0
@@ -67,8 +67,8 @@ require (
 	go.opentelemetry.io/otel/metric v1.48.0 // indirect
 	go.opentelemetry.io/proto/otlp v1.11.0 // indirect
 	go.uber.org/multierr v1.11.0 // indirect
-	golang.org/x/crypto v0.61.0 // indirect
-	golang.org/x/net v0.64.0 // indirect
+	golang.org/x/crypto v0.62.0 // indirect
+	golang.org/x/net v0.65.0 // indirect
 	golang.org/x/sync v0.25.0 // indirect
 	golang.org/x/sys v0.51.0 // indirect
 	golang.org/x/text v0.45.0 // indirect
