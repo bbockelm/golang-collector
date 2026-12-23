@@ -74,14 +74,6 @@ type replayScenario struct {
 	known map[string]string
 }
 
-// concurrentSessions is the "sessions" check's known divergence. The Go cycle
-// prefetches by opening every listed submitter's NEGOTIATE round before it
-// negotiates any (cycle/spin.go prefetchSpin), so a schedd with several
-// submitters holds several open sessions, each on its own socket; the C++
-// negotiator holds one session per schedd at a time (matchmaker.cpp
-// prefetchResourceRequestLists keys its work by schedd address).
-const concurrentSessions = "Go holds several NEGOTIATE sessions open on one schedd at once; C++ holds one"
-
 func TestNegotiatorReplay(t *testing.T) {
 	requireReplayTools(t)
 	goBin := buildReplayGoNegotiator(t)
@@ -370,9 +362,9 @@ func runReplayCompare(t *testing.T, goBin string, pool *negtest.ReplayPool, knob
 			t.Errorf("C++ negotiator held %d sessions open at once (%d same-owner waits); the harness assumes 1",
 				cpp.MaxOpenSessions, cpp.OwnerWaits)
 		}
-		if gon.MaxOpenSessions > 1 && !t.Failed() {
-			t.Skipf("known divergence: %s (%d at once; %d NEGOTIATEs read before the owner's previous session ended)",
-				concurrentSessions, gon.MaxOpenSessions, gon.OwnerWaits)
+		if gon.MaxOpenSessions != 1 || gon.OwnerWaits != 0 {
+			t.Errorf("Go negotiator held %d sessions open at once (%d NEGOTIATEs read before the owner's previous session ended); want 1, 0",
+				gon.MaxOpenSessions, gon.OwnerWaits)
 		}
 	})
 }
