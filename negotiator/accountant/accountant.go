@@ -1,6 +1,6 @@
 // Package accountant implements the HTCondor negotiator's accounting core in
 // Go: user priorities with half-life decay, weighted usage tabulation, the
-// native persistent state store, and the condor_userprio protocol surface.
+// persistent state store, and the condor_userprio protocol surface.
 //
 // It is a faithful port of src/condor_negotiator.V6/Accountant.cpp; the
 // normative specification is docs/NEGOTIATOR_DESIGN.md section 3. The exported
@@ -14,7 +14,10 @@
 package accountant
 
 import (
+	"context"
+	"errors"
 	"fmt"
+	"io/fs"
 	"log/slog"
 	"strings"
 	"sync"
@@ -76,6 +79,18 @@ const (
 	attrRoundRobinTime = "RoundRobinTime"
 )
 
+// storedAttrs lists every attribute the accountant writes to its records. An
+// encrypted local store seals these from the start; LocalBackend also seals any
+// other attribute a record carries before writing it.
+var storedAttrs = []string{
+	attrPriority, attrPriorityFactor, attrResourcesUsed, attrWeightedResourcesUsed,
+	attrHierWeightedResourcesUsed, attrUnchargedTime, attrWeightedUnchargedTime,
+	attrAccumulatedUsage, attrWeightedAccumulatedUsage, attrBeginUsageTime,
+	attrLastUsageTime, attrCeiling, attrFloor, attrLastUpdateTime, attrRemoteUser,
+	attrStartTime, attrSlotWeight, attrSubmitterShare, attrSubmitterLimit,
+	attrRoundRobinTime, attrLimitCount, attrMatchedConcurrencyLimits,
+}
+
 // slot ad attribute names.
 const (
 	slotName       = "Name"
@@ -113,15 +128,24 @@ type Config struct {
 	// consulted for a submitter's assigned group; a non-zero result overrides
 	// the default factor. Mirrors Accountant::getGroupPriorityFactor.
 	GroupPrioFactor func(group string) float64
-	// LogFile is ACCOUNTANT_DATABASE_FILE; "" means memory-only (tests).
-	LogFile string
+	// Backend persists the accountant's records; nil keeps them in memory only
+	// (tests). See OpenLocalBackend and NewRemoteBackend. The Accountant closes
+	// it.
+	Backend Backend
+	// ImportGoLog, when non-empty, is the path of a JSON-lines log written by an
+	// earlier Go negotiator (ACCOUNTANT_DATABASE_FILE). It is replayed into the
+	// store ONCE: only while the store holds no Customer records, and only if the
+	// file exists.
+	ImportGoLog string
 	// ImportFrom, when non-empty, is the path to a C++ negotiator
 	// Accountantnew.log (ClassAdLog journal) whose accumulated priority/usage
-	// is imported ONCE into a fresh native store, so a Go negotiator can take
-	// over a running C++ pool in place (roadmap #4). The import is a no-op when
-	// the native store already holds Customer records (an earlier run already
-	// imported), so it is safe to leave configured. See import.go.
+	// is imported ONCE into an empty store, so a Go negotiator can take over a
+	// running C++ pool in place (roadmap #4). The import is a no-op when the
+	// store already holds Customer records (an earlier run already imported), so
+	// it is safe to leave configured. See import.go.
 	ImportFrom string
+	// Logger for operational logging (default slog.Default()).
+	Logger *slog.Logger
 }
 
 // DefaultConfig returns a Config populated with the HTCondor default values,
@@ -150,9 +174,14 @@ type Accountant struct {
 
 var _ negotiator.Accountant = (*Accountant)(nil)
 
-// New constructs an Accountant, opening (or creating) its state store and
-// replaying any existing transaction log.
+// New constructs an Accountant, loading its state from cfg.Backend.
 func New(cfg Config) (*Accountant, error) {
+	return NewContext(context.Background(), cfg)
+}
+
+// NewContext is New with a context bounding the load: a remote backend retries
+// until its table loads or ctx ends. On error the backend is closed.
+func NewContext(ctx context.Context, cfg Config) (*Accountant, error) {
 	if cfg.HalfLife <= 0 {
 		cfg.HalfLife = time.Duration(defaultHalfLife) * time.Second
 	}
@@ -165,23 +194,43 @@ func New(cfg Config) (*Accountant, error) {
 	if cfg.RemotePrioFactor <= 0 {
 		cfg.RemotePrioFactor = 1e7
 	}
-	store, err := OpenStore(cfg.LogFile)
-	if err != nil {
+	log := cfg.Logger
+	if log == nil {
+		log = slog.Default()
+	}
+	store := newStore(cfg.Backend, log)
+	fail := func(err error) (*Accountant, error) {
+		_ = store.Close()
 		return nil, fmt.Errorf("accountant: %w", err)
 	}
-	// One-shot import of a C++ Accountantnew.log. IDEMPOTENCY GUARD: only when
-	// the freshly replayed native store holds no Customer records yet (a fresh
-	// native log). A later run replays the native log we wrote below, finds
-	// Customer records, and skips -- so ImportFrom may stay configured
-	// permanently (NEGOTIATOR_CPP_DIFFERENCES.md §3). Must run before the root
-	// group / reconcile bootstrap below, which itself writes Customer records.
+	if err := store.load(ctx); err != nil {
+		return fail(err)
+	}
+	// One-shot imports. IDEMPOTENCY GUARD: only while the store holds no
+	// Customer records. The first run's commit below persists what it imported,
+	// so a later run finds Customer records and skips -- the settings may stay
+	// configured permanently (NEGOTIATOR_CPP_DIFFERENCES.md §3). Both must run
+	// before the root group / reconcile bootstrap below, which itself writes
+	// Customer records. An earlier Go negotiator's log is newer than any C++
+	// log the pool migrated from, so it goes first.
+	if cfg.ImportGoLog != "" && store.count(tableCustomer) == 0 {
+		ads, torn, err := ImportGoLog(cfg.ImportGoLog)
+		switch {
+		case errors.Is(err, fs.ErrNotExist):
+		case err != nil:
+			return fail(fmt.Errorf("importing %q: %w", cfg.ImportGoLog, err))
+		default:
+			n := store.loadImported(ads)
+			log.Info("accountant: imported the Go negotiator's accountant log into the store",
+				"path", cfg.ImportGoLog, "records", n, "torn_last_line_ignored", torn)
+		}
+	}
 	if cfg.ImportFrom != "" && store.count(tableCustomer) == 0 {
 		n, err := store.loadCppAccountantLog(cfg.ImportFrom)
 		if err != nil {
-			_ = store.Close()
-			return nil, fmt.Errorf("accountant: importing %q: %w", cfg.ImportFrom, err)
+			return fail(fmt.Errorf("importing %q: %w", cfg.ImportFrom, err))
 		}
-		slog.Info("accountant: imported C++ Accountantnew.log into native store",
+		log.Info("accountant: imported C++ Accountantnew.log into the store",
 			"path", cfg.ImportFrom, "records", n)
 	}
 	a := &Accountant{
@@ -198,11 +247,30 @@ func New(cfg Config) (*Accountant, error) {
 	a.mu.Lock()
 	a.getPriorityLocked(RootGroupName)
 	a.reconcileResourcesUsed()
+	err := a.store.commit(true)
 	a.mu.Unlock()
+	if err != nil {
+		return fail(err)
+	}
 	return a, nil
 }
 
-// Close releases the state store.
+// unlock commits the operation's changes durably and releases a.mu. Every
+// method that takes a.mu releases it through unlock or unlockNondurable.
+func (a *Accountant) unlock() {
+	_ = a.store.commit(true) // a failure is logged, and the changes retried, by the store
+	a.mu.Unlock()
+}
+
+// unlockNondurable is unlock for AddMatch and RemoveMatch, which the C++
+// accountant commits with CommitNondurableTransaction (Accountant.cpp:929,
+// :1052): the next durable commit flushes them.
+func (a *Accountant) unlockNondurable() {
+	_ = a.store.commit(false)
+	a.mu.Unlock()
+}
+
+// Close saves what is not yet saved and releases the store.
 func (a *Accountant) Close() error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -275,7 +343,7 @@ func ancestorChain(group string) []string {
 // callers must treat the result as read-only.
 func (a *Accountant) GroupTree() *negotiator.GroupNode {
 	a.mu.Lock()
-	defer a.mu.Unlock()
+	defer a.unlock()
 	return a.groupTreeLocked()
 }
 
@@ -298,14 +366,14 @@ func (a *Accountant) groupTreeLocked() *negotiator.GroupNode {
 // RRTimeStore surface the group allocator uses for cross-cycle RR fairness.
 func (a *Accountant) GetGroupRRTime(group string) (float64, bool) {
 	a.mu.Lock()
-	defer a.mu.Unlock()
+	defer a.unlock()
 	return a.store.getFloat(tableCustomer, group, attrRoundRobinTime)
 }
 
 // SetGroupRRTime persists a group's round-robin timestamp (see GetGroupRRTime).
 func (a *Accountant) SetGroupRRTime(group string, t float64) {
 	a.mu.Lock()
-	defer a.mu.Unlock()
+	defer a.unlock()
 	a.store.setFloat(tableCustomer, group, attrRoundRobinTime, t)
 }
 
@@ -313,7 +381,7 @@ func (a *Accountant) SetGroupRRTime(group string, t float64) {
 // group name (Accountant.cpp:309).
 func (a *Accountant) GetWeightedResourcesUsed(name string) float64 {
 	a.mu.Lock()
-	defer a.mu.Unlock()
+	defer a.unlock()
 	v, _ := a.store.getFloat(tableCustomer, name, attrWeightedResourcesUsed)
 	return v
 }
@@ -322,7 +390,7 @@ func (a *Accountant) GetWeightedResourcesUsed(name string) float64 {
 // matching Accountant.cpp:335.
 func (a *Accountant) GetCeiling(submitter string) float64 {
 	a.mu.Lock()
-	defer a.mu.Unlock()
+	defer a.unlock()
 	v, ok := a.store.getInt(tableCustomer, submitter, attrCeiling)
 	if !ok || v < 0 {
 		return -1
@@ -334,7 +402,7 @@ func (a *Accountant) GetCeiling(submitter string) float64 {
 // Accountant.cpp:345.
 func (a *Accountant) GetFloor(submitter string) float64 {
 	a.mu.Lock()
-	defer a.mu.Unlock()
+	defer a.unlock()
 	v, ok := a.store.getInt(tableCustomer, submitter, attrFloor)
 	if !ok || v < 0 {
 		return 0

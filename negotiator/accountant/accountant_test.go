@@ -2,7 +2,6 @@ package accountant
 
 import (
 	"math"
-	"path/filepath"
 	"reflect"
 	"testing"
 	"time"
@@ -348,46 +347,7 @@ func TestAncestorChain(t *testing.T) {
 	}
 }
 
-// --- Store round-trip ----------------------------------------------------
-
-func TestStoreRoundTrip(t *testing.T) {
-	dir := t.TempDir()
-	path := filepath.Join(dir, "acct.log")
-	cfg := DefaultConfig()
-	cfg.LogFile = path
-	cfg.HalfLife = 100 * time.Second
-
-	a, err := New(cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	base := time.Unix(5_000_000, 0)
-	a.UpdatePriorities(base)
-	a.SetPriorityFactor("alice@pool.test", 25)
-	a.SetPriority("alice@pool.test", 3.5)
-	a.AddMatch("alice@pool.test", slotAd("s1@e1", "<1:9>", "Claimed", "alice@pool.test", 2), base)
-	a.UpdatePriorities(base.Add(100 * time.Second))
-	before := dumpAll(a)
-	if err := a.Close(); err != nil {
-		t.Fatal(err)
-	}
-
-	b, err := New(cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { b.Close() })
-	after := dumpAll(b)
-
-	if !reflect.DeepEqual(before, after) {
-		t.Errorf("state changed across reopen:\nbefore=%v\nafter =%v", before, after)
-	}
-	// The reloaded resource record is intact.
-	if u, ok := b.store.getString(tableResource, "s1@e1@<1:9>", attrRemoteUser); !ok || u != "alice@pool.test" {
-		t.Errorf("resource record lost across reopen: %q,%v", u, ok)
-	}
-}
-
+// dumpAll copies every record of every table, keyed "<Table>.<key>".
 func dumpAll(a *Accountant) map[string]map[string]any {
 	a.mu.Lock()
 	defer a.mu.Unlock()

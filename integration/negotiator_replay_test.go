@@ -408,7 +408,8 @@ func runReplaySide(t *testing.T, kind, goBin string, pool *negtest.ReplayPool, k
 	}
 	acctKnobs := "ACCOUNTANT_DATABASE_FILE = " + seed + "\n"
 	if kind == "go" {
-		acctKnobs = "ACCOUNTANT_DATABASE_FILE = " + filepath.Join(dir, "GoAccountant.log") + "\nACCOUNTANT_IMPORT_LOG = " + seed + "\n"
+		// The replay compares decisions, not storage: a plaintext store needs no pool key.
+		acctKnobs = "ACCOUNTANT_DB_PATH = " + filepath.Join(dir, "accountant") + "\nACCOUNTANT_DB_ENCRYPTION = False\nACCOUNTANT_IMPORT_LOG = " + seed + "\n"
 	}
 
 	// 1. The collector, on a port free for both TCP and UDP (DaemonCore binds

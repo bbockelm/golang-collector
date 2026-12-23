@@ -1,4 +1,4 @@
-package main
+package htcdb
 
 import (
 	"os"
@@ -10,7 +10,7 @@ import (
 
 // The first-non-empty-line / re-read-on-every-call behavior of the address file itself is
 // covered by golang-htcondor's locate_test.go. These tests cover the collector-specific
-// precedence layered on top of those primitives.
+// precedence layered on top of those primitives, with the collector's knobs.
 
 func TestDBAddressFilePathPrecedence(t *testing.T) {
 	// COLLECTOR_DB_ADDRESS_FILE is the collector override and wins outright.
@@ -18,21 +18,21 @@ func TestDBAddressFilePathPrecedence(t *testing.T) {
 	cfg.Set("COLLECTOR_DB_ADDRESS_FILE", "/custom/db.addr")
 	cfg.Set("HTCONDORDB_ADDRESS_FILE", "/other/htcondordb.addr")
 	cfg.Set("LOG", "/var/log/condor")
-	if got := dbAddressFilePath(cfg); got != "/custom/db.addr" {
+	if got := AddressFilePath(cfg, "COLLECTOR_DB_ADDRESS_FILE"); got != "/custom/db.addr" {
 		t.Errorf("override: got %q want /custom/db.addr", got)
 	}
 
 	// Without the override, defer to htcondordb's own knob.
 	cfg = config.NewEmpty()
 	cfg.Set("HTCONDORDB_ADDRESS_FILE", "/other/htcondordb.addr")
-	if got := dbAddressFilePath(cfg); got != "/other/htcondordb.addr" {
+	if got := AddressFilePath(cfg, "COLLECTOR_DB_ADDRESS_FILE"); got != "/other/htcondordb.addr" {
 		t.Errorf("htcondordb knob: got %q want /other/htcondordb.addr", got)
 	}
 
 	// Falling all the way through to the $(LOG)/.htcondordb_address default.
 	cfg = config.NewEmpty()
 	cfg.Set("LOG", "/var/log/condor")
-	if got, want := dbAddressFilePath(cfg), "/var/log/condor/.htcondordb_address"; got != want {
+	if got, want := AddressFilePath(cfg, "COLLECTOR_DB_ADDRESS_FILE"), "/var/log/condor/.htcondordb_address"; got != want {
 		t.Errorf("LOG default: got %q want %q", got, want)
 	}
 	// Note: config.NewEmpty() still carries a compiled-in LOG default, so the path is
@@ -43,7 +43,7 @@ func TestDBAddrResolver(t *testing.T) {
 	// COLLECTOR_DB_HOST is a static override -- no file, source names the knob.
 	cfg := config.NewEmpty()
 	cfg.Set("COLLECTOR_DB_HOST", "  db.example.org:9618  ")
-	resolve, source, err := dbAddrResolver(cfg)
+	resolve, source, err := AddrResolver(cfg, "COLLECTOR_DB_HOST", "COLLECTOR_DB_ADDRESS_FILE")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -62,7 +62,7 @@ func TestDBAddrResolver(t *testing.T) {
 	}
 	cfg = config.NewEmpty()
 	cfg.Set("COLLECTOR_DB_ADDRESS_FILE", af)
-	resolve, source, err = dbAddrResolver(cfg)
+	resolve, source, err = AddrResolver(cfg, "COLLECTOR_DB_HOST", "COLLECTOR_DB_ADDRESS_FILE")
 	if err != nil {
 		t.Fatal(err)
 	}

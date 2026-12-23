@@ -15,7 +15,7 @@ import (
 // floor. The returned value is real x factor.
 func (a *Accountant) GetPriority(submitter string) float64 {
 	a.mu.Lock()
-	defer a.mu.Unlock()
+	defer a.unlock()
 	return a.getPriorityLocked(submitter)
 }
 
@@ -46,7 +46,7 @@ func (a *Accountant) getPriorityLocked(name string) float64 {
 //  5. the default factor.
 func (a *Accountant) GetPriorityFactor(submitter string) float64 {
 	a.mu.Lock()
-	defer a.mu.Unlock()
+	defer a.unlock()
 	return a.getPriorityFactorLocked(submitter)
 }
 
@@ -85,7 +85,7 @@ func (a *Accountant) groupPriorityFactor(name string) float64 {
 // merely establishes the LastUpdateTime baseline.
 func (a *Accountant) UpdatePriorities(now time.Time) {
 	a.mu.Lock()
-	defer a.mu.Unlock()
+	defer a.unlock()
 
 	T := now.Unix()
 	timePassed := T - a.lastUpdate

@@ -184,7 +184,7 @@ type over TCP (no `CONDOR_VIEW_CLASSAD_TYPES` needed on the Go side). Note the C
 | `CONDOR_VIEW_HOST` | Comma/space-separated view collectors to forward every ad to (TCP). |
 | `COLLECTOR_STORE` | Ad store backend: `memory` (default), `embedded`, or `db` (see [Ad store backends](#ad-store-backends)). |
 | `COLLECTOR_DB_PATH` | `embedded` store location (default `$(LOCAL_DIR)/collector-db`). |
-| `COLLECTOR_DB_ENCRYPTION` | Encrypt the `embedded` store at rest under the pool signing key. Default `True`. |
+| `COLLECTOR_DB_ENCRYPTION` | `embedded` store: wrap the key that seals private attribute values under the pool signing keys. Default `True`. Only private attribute values are sealed (see [Ad store backends](#ad-store-backends)). |
 | `COLLECTOR_DB_HOST` | `db` store: address of the external database daemon (CEDAR). |
 | `COLLECTOR_BATCH_WINDOW_MS` | Ad-update batching window for the persistent backends. Default `100`; `0` disables. |
 | `COLLECTOR_BATCH_MAX_ADS` | Flush the batch early once this many ads buffer. Default `2048`. |
@@ -197,10 +197,17 @@ type over TCP (no `CONDOR_VIEW_CLASSAD_TYPES` needed on the Go side). Note the C
 | `COLLECTOR_FLUSH_TIMEOUT_S` | Bound on one backend flush, so a writer wedged on a dead-but-open connection retries. Default `300`; `0` = no bound. |
 | `COLLECTOR_PERSIST_SESSIONS` | Persist the CEDAR session cache across restarts (see below). Default off. |
 | `COLLECTOR_SESSION_CACHE_FILE` | Path to the encrypted session DB (default `$(SPOOL)/collector_sessions.db`). |
-| `SEC_PASSWORD_DIRECTORY` | Pool signing keys — required for session persistence, embedded-store encryption, and IDTOKENS. |
+| `SEC_PASSWORD_DIRECTORY` | Pool signing keys — required for session persistence, embedded-store and accountant-store encryption, and IDTOKENS. |
 | `ENABLE_CCB_SERVER` | Run an embedded CCB server on the collector's command socket. Default `True`, as in the C++ collector; set `False` to turn it off. The collector then advertises the minimum HTCondor version for CCB streaming (private-to-private) requests, cedar's `ccb.StreamingMinVersion`, in its security handshake. |
 | `NEGOTIATOR_EMBEDDED` | Run the negotiator inside `htc-collector` (reads the store directly). |
 | `NEGOTIATOR_WAKE_ON_NEW_SUBMITTER` | Start a negotiation cycle early (subject to `NEGOTIATOR_CYCLE_DELAY` and `NEGOTIATOR_MIN_INTERVAL`) when a submitter newly has idle jobs, without waiting for a schedd's `RESCHEDULE`. Default `True`. Embedded and standalone; the standalone `htc-negotiator` needs `htc-collector` as its collector. See [docs/NEGOTIATOR_CPP_DIFFERENCES.md](docs/NEGOTIATOR_CPP_DIFFERENCES.md#6-new-submitters-start-a-cycle-without-a-reschedule). |
+| `ACCOUNTANT_STORE` | Where the negotiator keeps its accountant state (priorities, usage, matched resources): `embedded` (default), a single-shard collection under `ACCOUNTANT_DB_PATH`; or `db`, a table in an HTCondorDB. In `db` mode the embedded negotiator starts negotiating once the table loads; the collector does not wait for it. |
+| `ACCOUNTANT_DB_PATH` | `embedded` accountant store directory. Default `$(SPOOL)/accountant`. One process opens it at a time. |
+| `ACCOUNTANT_DB_ENCRYPTION` | `embedded` accountant store: seal every attribute value under a key wrapped under the pool signing keys. Default `True`. Record keys and attribute names are not sealed (see [Accountant store encryption](#accountant-store-encryption)). |
+| `ACCOUNTANT_DB_TABLE` | `db` accountant store: the table. Default `Accountant`. |
+| `ACCOUNTANT_DB_HOST` / `ACCOUNTANT_DB_ADDRESS_FILE` | `db` accountant store: the database's address, else the file holding it (default `HTCONDORDB_ADDRESS_FILE`, else `$(LOG)/.htcondordb_address`). |
+| `ACCOUNTANT_IMPORT_LOG` | A C++ negotiator's `Accountantnew.log`, imported once into an accountant store that has no submitter records. |
+| `ACCOUNTANT_DATABASE_FILE` | The JSON-lines accountant log of an earlier Go negotiator, imported once into an accountant store that has no submitter records; read only when set in the configuration, else `$(SPOOL)/GoAccountant.log` if present. Nothing writes it. |
 | `COLLECTOR_METRICS_ADDRESS` / `-metrics` | Serve Prometheus metrics at `/metrics`. |
 | `COLLECTOR_UPDATE_INTERVAL` | Ad expiry sweep interval, and how often the collector refreshes its own Collector ad. Default `900`. |
 | `COLLECTOR_NAME` | `Name` of the collector's own Collector ad, with `@$(FULL_HOSTNAME)` appended when it has no `@`, as in the C++ collector. |
@@ -219,19 +226,25 @@ type over TCP (no `CONDOR_VIEW_CLASSAD_TYPES` needed on the Go side). Note the C
   (compressed, footprint-tuned). Fastest, but the pool is lost on restart.
 - **`embedded`** — ads are persisted to a local database under `COLLECTOR_DB_PATH`,
   so a restart resumes with the pool intact (stale ads are pruned by the startup
-  expiry sweep, not lost). Encrypted at rest by default (see below).
+  expiry sweep, not lost). Private attribute values are sealed (see below).
 - **`db`** — ads are stored in an external database daemon reached over CEDAR at
   `COLLECTOR_DB_HOST`, so several collectors can share one durable store.
 
-**Encryption at rest (`embedded`).** With `COLLECTOR_DB_ENCRYPTION = True` (the
-default), the embedded database is sealed under the pool signing key(s) in
-`SEC_PASSWORD_DIRECTORY` — the same key source and root-read mechanism as the
-[session cache](#encrypted-session-persistence-and-the-privilege-model), so the
-on-disk ads (including private ads such as claim capabilities) are unreadable
-without a key. As with session persistence, enabling encryption with no signing
-key available is a fatal misconfiguration rather than a silent fall back to
-plaintext; set `COLLECTOR_DB_ENCRYPTION = False` to store ads unencrypted (e.g. for
-testing).
+**Sealed attributes (`embedded`).** The embedded database seals the values of
+private attributes (`Capability`, `ClaimId`, `ClaimIds`, `ClaimIdList`,
+`ChildClaimIds`, `TransferKey`, and names beginning `_condor_priv`) with
+AES-256-GCM. Ad keys, attribute names and all other values are stored in the
+clear.
+
+- With `COLLECTOR_DB_ENCRYPTION = True` (the default), the sealing key is
+  wrapped under each pool signing key in `SEC_PASSWORD_DIRECTORY`, read as root
+  as for the [session cache](#encrypted-session-persistence-and-the-privilege-model).
+  Any one of those keys opens the database; a key added to the directory is
+  added to the database at the next start. No signing key available is a fatal
+  error.
+- With `COLLECTOR_DB_ENCRYPTION = False`, private values are still sealed, but
+  under a key stored unwrapped beside the data (`masterkey.unprotected`), so
+  anyone who can read the directory can read them.
 
 **Update batching.** For the persistent backends, ad updates are buffered for
 `COLLECTOR_BATCH_WINDOW_MS` (default `100`), deduplicated per ad, and committed in
@@ -295,6 +308,24 @@ the receiving goroutine while the backend is healthy. It is an escape hatch rath
 tuning knob: it cannot protect a producer that is already inside the backend when it
 stalls, so every daemon that advertises within `COLLECTOR_QUEUE_STALL_MS` of the onset
 blocks with it.
+
+### Accountant store encryption
+
+With `ACCOUNTANT_DB_ENCRYPTION = True` (the default), the negotiator's
+`embedded` accountant store seals every attribute value (priorities, usage,
+ceilings, match records) with AES-256-GCM. The sealing key is wrapped under the
+pool signing keys as for the collector's store (`masterkeys.json` in
+`ACCOUNTANT_DB_PATH`). Record keys (`Accountant.`, `Customer.<submitter or
+group>`, `Resource.<slot>@<address>`, `Accountant.ConcurrencyLimit.<name>`) and
+attribute names are stored in the clear. No signing key available is a fatal
+error.
+
+With `ACCOUNTANT_DB_ENCRYPTION = False` the store is plaintext. A store created
+encrypted does not open with `False`; one created with `False` has its values
+sealed on the first start with `True`.
+
+With `ACCOUNTANT_STORE = db` the negotiator seals nothing: encryption at rest is
+the HTCondorDB server's.
 
 ### Encrypted session persistence and the privilege model
 

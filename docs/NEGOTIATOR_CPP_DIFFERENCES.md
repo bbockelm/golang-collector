@@ -61,21 +61,34 @@ them:
 into the MVP feature set (preemption off, no concurrency limits, default p-slot
 handling). Widening scope is Phase 7.
 
-## 3. Accountant persistence: native log, not `Accountantnew.log`
+## 3. Accountant persistence: a ClassAd collection, not `Accountantnew.log`
 
 **C++** persists priority/usage state in `$(SPOOL)/Accountantnew.log`, a
-`ClassAdLog` transaction journal, and can resume a running pool's accumulated
-usage in place.
+`ClassAdLog` transaction journal.
 
-**Go** writes a **native JSONL transaction log** (`$(SPOOL)/GoAccountant.log` by
-default; memory-only when unset). It deliberately keeps the **C++ key/attribute
-shapes** — three namespaces `Accountant.` / `Customer.<name>` / `Resource.<startd@ip>`
-with the exact attr names — precisely so the deferred `Accountantnew.log`
-importer is a pure format adapter, not a re-modeling.
+**Go** keeps the same records, keyed as C++ keys them (`Accountant.`,
+`Customer.<name>`, `Resource.<startd@ip>`, with the C++ attribute names), as
+ClassAds in one table. `ACCOUNTANT_STORE` selects where:
 
-**Implication:** a Go negotiator **cannot take over a C++ pool's history yet** —
-it starts fresh. Point `ACCOUNTANT_DATABASE_FILE` at a new path when migrating.
-Don't hand it an `Accountantnew.log` expecting it to parse (Phase 7). The
+- `embedded` (default): a single-shard ClassAd collection in
+  `ACCOUNTANT_DB_PATH` (default `$(SPOOL)/accountant`). Every attribute value
+  is sealed under the pool signing keys unless `ACCOUNTANT_DB_ENCRYPTION =
+  False`; record keys and attribute names are not.
+- `db`: the table `ACCOUNTANT_DB_TABLE` (default `Accountant`) in an
+  HTCondorDB, found through `ACCOUNTANT_DB_HOST` or `ACCOUNTANT_DB_ADDRESS_FILE`.
+  Negotiation waits until the table loads. Writes that fail stay queued and
+  are retried.
+
+Each operation that changes state commits its changed records in one
+transaction when it returns. As in C++, `AddMatch` and `RemoveMatch` commit
+without waiting for the disk; every other change waits.
+
+`ACCOUNTANT_DATABASE_FILE` is not the store. When set, it names the JSON-lines
+log of an earlier Go negotiator, imported once.
+
+**Implication:** a Go negotiator takes over a C++ pool's history through
+`ACCOUNTANT_IMPORT_LOG` (or `htc-negotiator -import`), imported once into a
+store with no `Customer` records. Without it, it starts fresh. The
 write-on-read side effects of `GetPriority`/`GetPriorityFactor` ARE replicated
 (see §5).
 
