@@ -22,7 +22,8 @@
 //     readMatch GetString expects) + the enriched slot ad.
 //   - Reject sends REJECTED_WITH_REASON + the reason with the
 //     " |<autocluster>|<cluster>.<proc>|" suffix golang-ap's parseRejectRep reads.
-//   - End sends END_NEGOTIATE and returns the socket to the factory's cache.
+//   - End sends END_NEGOTIATE and returns the socket to the factory's cache,
+//     unless the schedd already ended the round (see session.peerEnded).
 package protocol
 
 import (
@@ -81,6 +82,13 @@ type session struct {
 	reused     bool // this round's socket came from the cache (warm)
 	progressed bool // read at least one reply since the current (re)dial
 	exhausted  bool // NO_MORE_JOBS seen this round
+	// peerEnded: the schedd answered a request batch with NO_MORE_JOBS and no
+	// JOB_INFO, which ends the round on its side (schedd_negotiate.cpp
+	// sendResourceRequestList / sendJobInfo set m_negotiation_finished) and
+	// returns the socket to waiting for the next command. END_NEGOTIATE must not
+	// follow: the schedd would read it as a new command. The C++ negotiator
+	// skips it in this case too (ResourceRequestList::tryRetrieve).
+	peerEnded bool
 }
 
 var _ negotiator.ScheddSession = (*session)(nil)
@@ -93,6 +101,7 @@ func (s *session) Begin(ctx context.Context, hdr *negotiator.NegotiateHeader) er
 	s.hdr = hdr
 	s.key = cacheKey{addr: s.scheddAddr, tag: hdr.SubmitterTag}
 	s.exhausted = false
+	s.peerEnded = false
 
 	if wc := s.f.take(s.key); wc != nil {
 		s.conn = wc
@@ -248,6 +257,7 @@ func (s *session) readRequests(ctx context.Context, max int) ([]*negotiator.Requ
 		case commands.NO_MORE_JOBS:
 			s.exhausted = true
 			s.progressed = true
+			s.peerEnded = len(out) == 0
 			return out, nil
 		case commands.JOB_INFO:
 			ad, err := resp.GetClassAd(ctx)
@@ -339,11 +349,17 @@ func (s *session) Reject(ctx context.Context, req *negotiator.Request, reason st
 	return nil
 }
 
-// End sends END_NEGOTIATE and returns the socket to the cache for warm reuse
-// next cycle. The session must not be used again after End.
+// End sends END_NEGOTIATE, unless the schedd already ended the round, and
+// returns the socket to the cache for warm reuse next cycle. The session must
+// not be used again after End.
 func (s *session) End(ctx context.Context) error {
 	if s.conn == nil {
 		return errors.New("negotiate: End on a closed session")
+	}
+	if s.peerEnded {
+		s.f.put(s.key, s.conn)
+		s.conn = nil
+		return nil
 	}
 	m := message.NewMessageForStream(s.conn.stream)
 	if err := m.PutInt(ctx, commands.END_NEGOTIATE); err != nil {

@@ -107,8 +107,8 @@ type GroupNode struct {
 	Submitters []*classad.ClassAd
 }
 
-// SlotView is the cycle's mutable view over a snapshot's slots: consumed slots
-// drop out, p-slots persist across matches, and the canonical scan order is
+// SlotView is the cycle's mutable view over a snapshot's slots: matched slots
+// drop out for the rest of the cycle, and the canonical scan order is
 // fixed once so sharded scans stay deterministic.
 type SlotView interface {
 	// Len returns the number of live candidates.
@@ -116,8 +116,8 @@ type SlotView interface {
 	// Scan calls fn(scanIndex, slotAd) for every live candidate. Callers may
 	// shard by index range; scanIndex is stable for the cycle.
 	Scan(fn func(i int, slot *classad.ClassAd) bool)
-	// Consume removes a matched slot from the view (p-slots stay; see design
-	// doc 4.4).
+	// Consume removes a matched slot from the view, partitionable slots
+	// included.
 	Consume(i int)
 	// ClaimID looks up the claim secret for a slot (from the snapshot's
 	// private ads); the returned id is single-use.

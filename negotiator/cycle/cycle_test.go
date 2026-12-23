@@ -252,13 +252,16 @@ func TestRejectUnsatisfiable(t *testing.T) {
 	}
 }
 
-// TestPslotMatchedMultipleTimes: a partitionable slot stays in the candidate
-// set after a match (design doc 4.4) and satisfies a whole request group.
-func TestPslotMatchedMultipleTimes(t *testing.T) {
+// TestPslotMatchedOncePerCycle: a matched partitionable slot leaves the
+// candidate set like a static one, so a request group of three that only the
+// p-slot fits gets one match and the rest are rejected. The C++ negotiator
+// erases the offer unless a consumption policy applies (matchmaker.cpp:4805-4830);
+// the schedd places the rest of the group on the p-slot's leftovers.
+func TestPslotMatchedOncePerCycle(t *testing.T) {
 	ctx := testCtx(t)
 
 	// One 8-cpu pslot with an explicit SlotWeight of 1 plus four fillers the
-	// job refuses, so the pie (5) leaves room for repeated pslot matches.
+	// job refuses, so the pie (5) would leave room for repeated pslot matches.
 	pslot := machineAd(t, "pslot1@ep", 8)
 	pslot.InsertAttrBool("PartitionableSlot", true)
 	pslot.InsertAttrFloat("SlotWeight", 1.0)
@@ -286,20 +289,15 @@ func TestPslotMatchedMultipleTimes(t *testing.T) {
 	waitSched(t, ctx, cf, sched)
 
 	got := matchesByOwner(sched)["dave@pool"]
-	if len(got) != 3 {
-		t.Fatalf("pslot matches = %d (%v), want 3", len(got), got)
+	if len(got) != 1 || got[0] != "pslot1@ep" {
+		t.Fatalf("pslot matches = %v, want exactly [pslot1@ep]", got)
 	}
-	for i, name := range got {
-		if name != "pslot1@ep" {
-			t.Errorf("match %d went to %q, want pslot1@ep", i, name)
-		}
-	}
-	// All three group members were assigned.
 	log0 := sched.Logs()[0]
-	for i, m := range log0.Matches {
-		if m.AssignedCluster != 9 || m.AssignedProc != i {
-			t.Errorf("match %d assigned %d.%d, want 9.%d", i, m.AssignedCluster, m.AssignedProc, i)
-		}
+	if m := log0.Matches[0]; m.AssignedCluster != 9 || m.AssignedProc != 0 {
+		t.Errorf("match assigned %d.%d, want 9.0", m.AssignedCluster, m.AssignedProc)
+	}
+	if len(log0.Rejects) == 0 {
+		t.Errorf("no rejection for the rest of the group")
 	}
 }
 

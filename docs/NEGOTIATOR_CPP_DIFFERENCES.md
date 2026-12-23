@@ -52,8 +52,9 @@ them:
   hands the whole slot + claim to the schedd; the EP carves dynamic slots via the
   claim-leftovers protocol (this was the design intent). C++'s consumption
   policies (`CP_MATCH_COST`, `cp_deduct_assets`) and `NEGOTIATOR_DEPTH_FIRST`
-  that let one cycle pack many jobs into a p-slot are **not** implemented. On a
-  p-slot pool without those knobs the outcomes agree; with them they will not.
+  that let one cycle pack many jobs into a p-slot are **not** implemented. Without
+  them each p-slot is matched once per cycle on both sides, and the outcomes
+  agree; with them they will not.
 
 **Implication:** the first differential harness must config the C++ negotiator
 into the MVP feature set (preemption off, no concurrency limits, default p-slot
