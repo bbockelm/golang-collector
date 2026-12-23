@@ -52,6 +52,16 @@ func TestGoNegotiatorUnderCondorMaster(t *testing.T) {
 	runSleepJob(t, h, tmp)
 	t.Log("job completed: the Go negotiator matched a C++ schedd's job to a C++ startd end-to-end")
 
+	// The C++ collector does not serve WatchAds, so the new-submitter wake
+	// is unavailable: said once, however often the watch is retried.
+	negLog, err := os.ReadFile(filepath.Join(logDir, "NegotiatorLog"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := strings.Count(string(negLog), "cannot watch submitter ads"); n != 1 {
+		t.Errorf("NegotiatorLog reports the unavailable submitter watch %d times, want 1", n)
+	}
+
 	// condor_ping (DC_SEC_QUERY) answers each level as the C++ collector does
 	// under the same policy.
 	negAddr, err := os.ReadFile(filepath.Join(logDir, ".negotiator_address"))

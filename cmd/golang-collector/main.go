@@ -506,8 +506,24 @@ func maybeStartEmbeddedNegotiator(ctx context.Context, d *daemon.Daemon, cfg *co
 	}
 	neg.RegisterOn(srv)
 	neg.StartBackground(ctx)
+
+	// NEGOTIATOR_WAKE_ON_NEW_SUBMITTER: start a cycle early when a submitter
+	// newly has idle jobs, as a schedd's RESCHEDULE would (flocking schedds
+	// send none to a negotiator that does not authorize them at DAEMON).
+	wakeOnNew := configBool(cfg, "NEGOTIATOR_WAKE_ON_NEW_SUBMITTER", true)
+	if wakeOnNew {
+		dw, err := source.NewDemandWatcher(source.EmbeddedSubmitterWatch(st), source.DemandConfig{
+			SubmitterConstraint: configString(cfg, "NEGOTIATOR_SUBMITTER_CONSTRAINT"),
+			Wake:                neg.Wake,
+			Logger:              d.Slog(),
+		})
+		if err != nil {
+			return fmt.Errorf("embedded negotiator: %w", err)
+		}
+		go dw.Run(ctx)
+	}
 	slog.Info("embedded negotiator enabled", "advertised_address", pubAddr,
-		"accountant_db", acctCfg.LogFile)
+		"accountant_db", acctCfg.LogFile, "wake_on_new_submitter", wakeOnNew)
 	return nil
 }
 

@@ -200,6 +200,7 @@ type over TCP (no `CONDOR_VIEW_CLASSAD_TYPES` needed on the Go side). Note the C
 | `SEC_PASSWORD_DIRECTORY` | Pool signing keys — required for session persistence, embedded-store encryption, and IDTOKENS. |
 | `ENABLE_CCB_SERVER` | Run an embedded CCB server on the collector's command socket. Default `True`, as in the C++ collector; set `False` to turn it off. The collector then advertises the minimum HTCondor version for CCB streaming (private-to-private) requests, cedar's `ccb.StreamingMinVersion`, in its security handshake. |
 | `NEGOTIATOR_EMBEDDED` | Run the negotiator inside `htc-collector` (reads the store directly). |
+| `NEGOTIATOR_WAKE_ON_NEW_SUBMITTER` | Start a negotiation cycle early (subject to `NEGOTIATOR_CYCLE_DELAY` and `NEGOTIATOR_MIN_INTERVAL`) when a submitter newly has idle jobs, without waiting for a schedd's `RESCHEDULE`. Default `True`. Embedded and standalone; the standalone `htc-negotiator` needs `htc-collector` as its collector. See [docs/NEGOTIATOR_CPP_DIFFERENCES.md](docs/NEGOTIATOR_CPP_DIFFERENCES.md#6-new-submitters-start-a-cycle-without-a-reschedule). |
 | `COLLECTOR_METRICS_ADDRESS` / `-metrics` | Serve Prometheus metrics at `/metrics`. |
 | `COLLECTOR_UPDATE_INTERVAL` | Ad expiry sweep interval, and how often the collector refreshes its own Collector ad. Default `900`. |
 | `COLLECTOR_NAME` | `Name` of the collector's own Collector ad, with `@$(FULL_HOSTNAME)` appended when it has no `@`, as in the C++ collector. |
