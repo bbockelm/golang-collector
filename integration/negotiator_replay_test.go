@@ -249,6 +249,15 @@ PREEMPTION_REQUIREMENTS = RemoteUserPrio > SubmitterUserPrio * 1.2
 			gen:   negtest.ReplayGenParams{Slots: 30, Submitters: 4, RRLDepth: 8, AutoClusters: 4, Partitionable: true},
 			seeds: []int64{51, 52, 53},
 		},
+		{
+			// Claimed p-slots with WorkingCM set are trimmed before matching
+			// (MATCH_WORKING_CM_SLOTS defaults to false).
+			name:  "pslot_working_cm",
+			knobs: noPreempt,
+			gen: negtest.ReplayGenParams{Slots: 30, Submitters: 4, RRLDepth: 8, AutoClusters: 4, Partitionable: true,
+				WorkingCMFrac: 0.4},
+			seeds: []int64{51, 52, 53},
+		},
 	}
 
 	for _, sc := range scenarios {

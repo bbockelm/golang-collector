@@ -100,6 +100,10 @@ type ReplayGenParams struct {
 	// ClaimedFrac claims that fraction of the slots to existing submitters
 	// (State=Claimed, RemoteUser/RemoteOwner set), for preemption scenarios.
 	ClaimedFrac float64
+	// WorkingCMFrac marks that fraction of the unclaimed slots Claimed/Idle
+	// with WorkingCM set, as a partitionable slot claimed whole by a schedd
+	// and reporting to another central manager advertises itself.
+	WorkingCMFrac float64
 }
 
 // GenerateReplayPool builds a deterministic replay fixture from the synthetic
@@ -201,7 +205,30 @@ func GenerateReplayPool(p ReplayGenParams) *ReplayPool {
 	if p.ClaimedFrac > 0 {
 		claimSlots(pool, rng, p.ClaimedFrac)
 	}
+	if p.WorkingCMFrac > 0 {
+		workingCMSlots(pool, rng, p.WorkingCMFrac)
+	}
 	return pool
+}
+
+// workingCMSlots marks a fraction of the unclaimed slots Claimed/Idle with
+// WorkingCM set.
+func workingCMSlots(pool *ReplayPool, rng *rand.Rand, frac float64) {
+	n := int(float64(len(pool.Slots)) * frac)
+	for _, idx := range rng.Perm(len(pool.Slots)) {
+		if n == 0 {
+			return
+		}
+		ad := pool.Slots[idx]
+		if state, _ := ad.EvaluateAttrString("State"); state == "Claimed" {
+			continue
+		}
+		ad.InsertAttrString("State", "Claimed")
+		ad.InsertAttrString("Activity", "Idle")
+		ad.InsertAttrString("WorkingCM", "working-cm.replay:9618")
+		ad.InsertAttr("EnteredCurrentState", 1000)
+		n--
+	}
 }
 
 // claimSlots marks a fraction of the slots Claimed/Busy by a random submitter

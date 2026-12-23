@@ -54,6 +54,7 @@ func ConfigFromKnobs(get accountant.KnobGetter) Config {
 	}
 	cfg.DisableSlotWeights = !knobBool(get, "NEGOTIATOR_USE_SLOT_WEIGHTS", true)
 	cfg.ConsiderPreemption = knobBool(get, "NEGOTIATOR_CONSIDER_PREEMPTION", true)
+	cfg.MatchWorkingCMSlots = knobBool(get, "MATCH_WORKING_CM_SLOTS", false)
 	if v, ok := get("PREEMPTION_REQUIREMENTS"); ok {
 		cfg.PreemptionRequirements = strings.TrimSpace(v)
 	}

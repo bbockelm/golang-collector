@@ -329,17 +329,14 @@ Not ported:
   (`NEGOTIATOR_PRIORITY_SLOT_CONSTRAINT`, `NEGOTIATOR_PRIORITY_SUBMITTER_CONSTRAINT`),
   explicit negotiation rounds, and floor rounds sized from floor-capped limits.
 - **HTCONDOR-3900** (26.1+): slot bundles.
-- **HTCONDOR-4073** (26.0.3, 26.2.2): claimed slots with `WantMatching = false`
-  (OCU claims), and claimed p-slots with `WorkingCM` set unless
-  `MATCH_WORKING_CM_SLOTS`, are trimmed before matching
-  (`trimStartdAds_UnmatchableClaimedLogic`). Go trims neither, so with preemption
-  on it can choose them as preemption candidates.
-- **HTCONDOR-4152** (main): `hgq_negotiate_with_all_groups` divided by `maxdelta`
-  when it is 0, so a group under its quota never matched. `groupalloc.go` has the
-  same `n/maxdelta`.
 - **HTCONDOR-3764** (25.12+): the `MANAGE_*` lease commands (#8).
 
-Ported or not applicable: HTCONDOR-3904 (zeroed usage counters), HTCONDOR-3998
+Ported or not applicable: HTCONDOR-4073 (claimed slots with
+`WantMatching = false`, and claimed p-slots with `WorkingCM` set unless
+`MATCH_WORKING_CM_SLOTS`, are trimmed before matching; Go has no `pslotMultiMatch`
+for its dslot change), HTCONDOR-4152 (a group under its quota negotiates
+for it when `maxdelta` is 0; its schedd `SlotWeight` change is not negotiator
+code), HTCONDOR-3904 (zeroed usage counters), HTCONDOR-3998
 (Go already clamps the priority factor and computes no absolute share),
 HTCONDOR-4136 (the submitter ad's Capability session is used only while
 `SEC_ENABLE_MATCH_PASSWORD_AUTHENTICATION` is on), the HTCONDOR-3247

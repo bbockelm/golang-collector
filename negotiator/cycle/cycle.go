@@ -195,8 +195,10 @@ func (c *Cycle) run(ctx context.Context, tr *cycleTrace) (*negotiator.CycleStats
 	// Trim (trimStartdAds_PreemptionLogic, matchmaker.cpp:2941-3010). Preemption
 	// off: claimed/preempting non-pslot ads leave the candidate set. Preemption
 	// on (with early preemption off, as here): keep claimed slots as preemption
-	// candidates but drop ads still in retirement.
+	// candidates but drop ads still in retirement. Then drop claimed slots that
+	// do not want matching (trimStartdAds_UnmatchableClaimedLogic).
 	trimmed := trimSlots(snap.Slots, c.cfg.ConsiderPreemption)
+	trimmed = trimUnmatchableClaimed(trimmed, c.cfg.MatchWorkingCMSlots)
 	stats.TrimmedSlots = len(snap.Slots) - len(trimmed)
 	stats.CandidateSlots = len(trimmed)
 
@@ -515,6 +517,31 @@ func trimSlots(slots []*classad.ClassAd, considerPreemption bool) []*classad.Cla
 		if state == "Claimed" || state == "Preempting" {
 			if pslot, ok := s.EvaluateAttrBool("PartitionableSlot"); !ok || !pslot {
 				continue
+			}
+		}
+		out = append(out, s)
+	}
+	return out
+}
+
+// trimUnmatchableClaimed ports trimStartdAds_UnmatchableClaimedLogic: it drops
+// Claimed slots whose ad has WantMatching = false (a slot holding an OCU claim,
+// which only the holding schedd uses), and Claimed partitionable slots with
+// WorkingCM set unless matchWorkingCM (MATCH_WORKING_CM_SLOTS). It filters
+// slots in place.
+func trimUnmatchableClaimed(slots []*classad.ClassAd, matchWorkingCM bool) []*classad.ClassAd {
+	out := slots[:0]
+	for _, s := range slots {
+		if state, _ := s.EvaluateAttrString("State"); state == "Claimed" {
+			if want, ok := s.EvaluateAttrBool("WantMatching"); ok && !want {
+				continue
+			}
+			if !matchWorkingCM {
+				if pslot, ok := s.EvaluateAttrBool("PartitionableSlot"); ok && pslot {
+					if cm, _ := s.EvaluateAttrString("WorkingCM"); cm != "" {
+						continue
+					}
+				}
 			}
 		}
 		out = append(out, s)
