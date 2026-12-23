@@ -103,6 +103,7 @@ type RemoteBackend struct {
 
 	mu      sync.Mutex
 	pending map[string]*classad.ClassAd // queued records; a nil ad is a delete
+	writing int                         // records of the flush in progress
 	closed  bool
 	started bool
 
@@ -353,6 +354,7 @@ func (r *RemoteBackend) flushOnce(parent context.Context, timeout time.Duration)
 	r.mu.Lock()
 	batch := r.pending
 	r.pending = map[string]*classad.ClassAd{}
+	r.writing = len(batch)
 	r.mu.Unlock()
 	if len(batch) == 0 {
 		return 0, nil
@@ -362,14 +364,17 @@ func (r *RemoteBackend) flushOnce(parent context.Context, timeout time.Duration)
 	err := r.write(ctx, batch)
 	if err != nil {
 		r.dropClient()
-		r.mu.Lock()
+	}
+	r.mu.Lock()
+	if err != nil {
 		for k, v := range batch {
 			if _, newer := r.pending[k]; !newer {
 				r.pending[k] = v
 			}
 		}
-		r.mu.Unlock()
 	}
+	r.writing = 0
+	r.mu.Unlock()
 	return len(batch), err
 }
 
@@ -440,9 +445,10 @@ func (r *RemoteBackend) Close() error {
 	return err
 }
 
-// Pending returns how many records are queued for the database.
+// Pending returns how many records are not yet saved to the database: queued,
+// or in a write that has not finished.
 func (r *RemoteBackend) Pending() int {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return len(r.pending)
+	return len(r.pending) + r.writing
 }

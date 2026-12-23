@@ -271,6 +271,10 @@ func TestRemoteOutageKeepsRecords(t *testing.T) {
 	if n, _ := ads["Customer.bob@pool.test"].EvaluateAttrInt(attrResourcesUsed); n != 1 {
 		t.Errorf("bob ResourcesUsed = %d, want 1", n)
 	}
+	// The flusher logs the recovery after the write it reports has landed.
+	waitFor(t, "the recovery to be logged", func() bool {
+		return strings.Contains(logs.String(), "database reachable again")
+	})
 	out := logs.String()
 	if n := strings.Count(out, "cannot save accountant records"); n != 1 {
 		t.Errorf("the outage was logged %d times, want once:\n%s", n, out)
