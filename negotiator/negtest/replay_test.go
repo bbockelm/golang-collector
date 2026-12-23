@@ -2,6 +2,7 @@ package negtest
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -11,6 +12,7 @@ import (
 	"time"
 
 	"github.com/PelicanPlatform/classad/classad"
+	"github.com/htcondor/cedar/stream"
 
 	"github.com/bbockelm/golang-collector/negotiator"
 	"github.com/bbockelm/golang-collector/negotiator/accountant"
@@ -160,5 +162,92 @@ func TestReplayScheddConsumesIdleJobs(t *testing.T) {
 	}
 	if len(o.Surplus) != 1 || !strings.Contains(o.Surplus[0], "slotD") {
 		t.Errorf("surplus = %v, want the slotD match", o.Surplus)
+	}
+}
+
+// TestReplayScheddOrdersSameOwnerSessions checks that a NEGOTIATE for an owner
+// whose previous session is still open on another socket is not served until
+// that session ends, so its request list counts the earlier session's matches.
+func TestReplayScheddOrdersSameOwnerSessions(t *testing.T) {
+	pool := GenerateReplayPool(ReplayGenParams{Seed: 1, Submitters: 1, RRLDepth: 2})
+	sub := pool.Submitters[0]
+	sub.Requests[0].Count = 1
+	pool.Submitters[0] = sub
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	s, err := StartReplaySchedd(ctx, pool)
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := strings.Trim(s.Addr(), "<>")
+	// Two factories, so the two sessions use two sockets.
+	sfA, sfB := protocol.NewFactory(ReplayServerSecurity()), protocol.NewFactory(ReplayServerSecurity())
+	defer sfA.CloseAll()
+	defer sfB.CloseAll()
+	hdr := &negotiator.NegotiateHeader{Owner: sub.Name}
+
+	a := sfA.Session(sub.Name, "replay-schedd", addr, nil)
+	if err := a.Begin(ctx, hdr); err != nil {
+		t.Fatalf("begin A: %v", err)
+	}
+	reqs, err := a.FetchRequests(ctx, 10)
+	if err != nil || len(reqs) != 2 {
+		t.Fatalf("fetch A: %d requests, %v", len(reqs), err)
+	}
+	ad := classad.New()
+	ad.InsertAttrString("Name", "slotA")
+	if err := a.SendMatch(ctx, &negotiator.MatchResult{Request: reqs[0], SlotAd: ad, ClaimID: "claim"}); err != nil {
+		t.Fatalf("send match: %v", err)
+	}
+
+	type fetched struct {
+		sess negotiator.ScheddSession
+		reqs []*negotiator.Request
+		err  error
+	}
+	got := make(chan fetched, 1)
+	go func() {
+		var f fetched
+		// B's dial may resume A's cached security session, which this server
+		// refuses on a second connection; cedar then drops the cached session,
+		// and one retry authenticates afresh.
+		for try := 0; try < 2; try++ {
+			b := sfB.Session(sub.Name, "replay-schedd", addr, nil)
+			if f.err = b.Begin(ctx, hdr); f.err == nil {
+				f.reqs, f.err = b.FetchRequests(ctx, 10)
+				f.sess = b
+			}
+			if !errors.Is(f.err, stream.ErrResumedSessionRejected) {
+				break
+			}
+		}
+		got <- f
+	}()
+	select {
+	case f := <-got:
+		t.Fatalf("session B was served while A was open: %d requests, %v", len(f.reqs), f.err)
+	case <-time.After(200 * time.Millisecond):
+	}
+	if err := a.End(ctx); err != nil {
+		t.Fatalf("end A: %v", err)
+	}
+	f := <-got
+	if f.err != nil {
+		t.Fatalf("session B: %v", f.err)
+	}
+	if len(f.reqs) != 1 || f.reqs[0].Cluster != sub.Requests[1].Cluster {
+		t.Fatalf("session B offered %+v, want only %s", f.reqs, sub.Requests[1].ID())
+	}
+	if err := f.sess.End(ctx); err != nil {
+		t.Fatalf("end B: %v", err)
+	}
+	if err := s.WaitQuiet(ctx, 50*time.Millisecond); err != nil {
+		t.Fatal(err)
+	}
+	if errs := s.Errors(); len(errs) > 0 {
+		t.Fatalf("schedd errors: %v", errs)
+	}
+	if s.MaxOpenSessions() != 2 || s.OwnerWaits() != 1 {
+		t.Errorf("MaxOpenSessions = %d, OwnerWaits = %d; want 2, 1", s.MaxOpenSessions(), s.OwnerWaits())
 	}
 }

@@ -44,6 +44,15 @@ import (
 //     (sendResourceRequestList / sendJobInfo set m_negotiation_finished; the
 //     C++ negotiator's tryRetrieve documents the same rule). Either way the
 //     socket is kept for the negotiator's next NEGOTIATE.
+//   - A NEGOTIATE for an owner whose previous session is still open on another
+//     connection waits for that session to end before it builds its request
+//     list. The protocol has no reply to PERMISSION_AND_AD or END_NEGOTIATE,
+//     so a negotiator that moves a submitter to a new socket can have its
+//     next NEGOTIATE read before the old socket's trailing matches; without
+//     the wait, the list would count jobs those matches already took, and the
+//     outcome would depend on goroutine scheduling. The C++ negotiator never
+//     needs the wait (it holds one session per schedd at a time, on one
+//     socket); MaxOpenSessions records how many the negotiator held at once.
 //   - A negotiate opcode that arrives after the schedd ended the session is
 //     read by the real schedd as the next command, after which it fails to
 //     read a NEGOTIATE header and closes the socket (negotiatorSocketHandler
@@ -61,9 +70,14 @@ type ReplaySchedd struct {
 	active   int       // NEGOTIATE sessions between header and END_NEGOTIATE
 	lastSeen time.Time // last protocol activity
 	sessions int       // NEGOTIATE headers read
-	errs     []string
-	matches  []ReplayMatch
-	rejects  []ReplayReject
+	// ownerOpen counts each owner's open sessions; ownerWaits counts the
+	// NEGOTIATEs that waited for an earlier session of their owner to end.
+	ownerOpen  map[string]int
+	ownerWaits int
+	maxOpen    int // most sessions open at once
+	errs       []string
+	matches    []ReplayMatch
+	rejects    []ReplayReject
 	// violations are protocol messages the real schedd would not accept.
 	violations []ReplayViolation
 	// lastEnd records, per connection, how its last session ended.
@@ -166,10 +180,11 @@ func StartReplaySchedd(ctx context.Context, pool *ReplayPool) (*ReplaySchedd, er
 		return nil, err
 	}
 	s := &ReplaySchedd{
-		srv:     cedarserver.New(ReplayServerSecurity()),
-		ln:      ln,
-		subs:    map[string]*replaySub{},
-		lastEnd: map[any]string{},
+		srv:       cedarserver.New(ReplayServerSecurity()),
+		ln:        ln,
+		subs:      map[string]*replaySub{},
+		lastEnd:   map[any]string{},
+		ownerOpen: map[string]int{},
 	}
 	for _, sub := range pool.Submitters {
 		rs := &replaySub{byID: map[string]*replayGroup{}}
@@ -230,6 +245,21 @@ func (s *ReplaySchedd) Sessions() int {
 	return s.sessions
 }
 
+// MaxOpenSessions is the most NEGOTIATE sessions that were open at once.
+func (s *ReplaySchedd) MaxOpenSessions() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.maxOpen
+}
+
+// OwnerWaits is the number of NEGOTIATEs that waited for an earlier session of
+// the same owner, still open on another connection, to end.
+func (s *ReplaySchedd) OwnerWaits() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.ownerWaits
+}
+
 // Errors returns protocol errors the schedd hit (unexpected opcodes, unknown
 // owners or requests, read failures other than a clean close).
 func (s *ReplaySchedd) Errors() []string {
@@ -274,6 +304,8 @@ func (s *ReplaySchedd) Outcome() *ReplayOutcome {
 		o.Rejects[r.Submitter] = append(o.Rejects[r.Submitter], r.Request)
 	}
 	o.Violations = append(o.Violations, s.violations...)
+	o.MaxOpenSessions = s.maxOpen
+	o.OwnerWaits = s.ownerWaits
 	for _, v := range o.Matches {
 		sort.Strings(v)
 	}
@@ -309,29 +341,42 @@ func (s *ReplaySchedd) handle(ctx context.Context, c *cedarserver.Conn) error {
 	s.mu.Lock()
 	s.sessions++
 	s.active++
+	s.maxOpen = max(s.maxOpen, s.active)
 	s.touch()
 	sub := s.subs[owner]
 	s.mu.Unlock()
 	ended := false
+	ownerHeld := false
+	// release ends this session's hold on its owner and on the open count.
+	release := func() {
+		if ended {
+			return
+		}
+		ended = true
+		s.active--
+		if ownerHeld {
+			s.ownerOpen[owner]--
+		}
+		s.touch()
+	}
 	// endSession marks the session over (the schedd will read the next message
 	// as a new command) and keeps the socket.
 	endSession := func(how string) {
 		s.mu.Lock()
-		s.active--
-		ended = true
+		release()
 		s.lastEnd[c.Stream] = how
-		s.touch()
 		s.mu.Unlock()
 		c.KeepAlive()
 	}
 	defer func() {
 		s.mu.Lock()
-		if !ended {
-			s.active--
-		}
-		s.touch()
+		release()
 		s.mu.Unlock()
 	}()
+	if err := s.waitOwner(ctx, owner); err != nil {
+		return s.fail("%s: %v", owner, err)
+	}
+	ownerHeld = true
 	if sub == nil {
 		// A real schedd answers an unknown owner with NO_MORE_JOBS on the
 		// first request; record it, since the harness never advertises one.
@@ -493,6 +538,40 @@ func (s *ReplaySchedd) handle(ctx context.Context, c *cedarserver.Conn) error {
 	}
 }
 
+// ownerWaitLimit bounds how long a NEGOTIATE waits for its owner's earlier
+// session to end. The negotiator wrote that session's last message before it
+// started the new one, so the wait is only for this process to read it; a
+// timeout means the negotiator held two sessions of one owner open at once.
+const ownerWaitLimit = 30 * time.Second
+
+// waitOwner blocks until no other session of owner is open, then counts this
+// one as open.
+func (s *ReplaySchedd) waitOwner(ctx context.Context, owner string) error {
+	deadline := time.Now().Add(ownerWaitLimit)
+	waited := false
+	for {
+		s.mu.Lock()
+		if s.ownerOpen[owner] == 0 {
+			s.ownerOpen[owner]++
+			if waited {
+				s.ownerWaits++
+			}
+			s.mu.Unlock()
+			return nil
+		}
+		s.mu.Unlock()
+		waited = true
+		if time.Now().After(deadline) {
+			return fmt.Errorf("NEGOTIATE while another session of the owner stayed open for %v", ownerWaitLimit)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(2 * time.Millisecond):
+		}
+	}
+}
+
 // FormatOutcome renders an outcome as sorted text, one line per decision, for
 // test logs and divergence reports.
 func FormatOutcome(o *ReplayOutcome) string {
@@ -522,5 +601,6 @@ func FormatOutcome(o *ReplayOutcome) string {
 	for _, v := range o.Violations {
 		fmt.Fprintf(&b, "  PROTOCOL VIOLATION %s\n", v)
 	}
+	fmt.Fprintf(&b, "  sessions open at once: %d; NEGOTIATEs that waited for the owner's earlier session: %d\n", o.MaxOpenSessions, o.OwnerWaits)
 	return b.String()
 }

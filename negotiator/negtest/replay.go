@@ -345,6 +345,11 @@ type ReplayOutcome struct {
 	// Violations lists negotiate opcodes that arrived after the schedd had
 	// ended the session (see ReplaySchedd).
 	Violations []ReplayViolation
+	// MaxOpenSessions is the most NEGOTIATE sessions the negotiator held open
+	// on the schedd at once; OwnerWaits counts NEGOTIATEs the schedd held
+	// until an earlier session of the same owner ended (see ReplaySchedd).
+	MaxOpenSessions int
+	OwnerWaits      int
 }
 
 // TotalMatches is the number of matches across all submitters.
