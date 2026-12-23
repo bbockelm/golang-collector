@@ -5,19 +5,27 @@
 // serial spine in submitter-sorted order in both modes. Fast mode overlaps
 // only I/O:
 //
-//   - prefetch: each spin's NEGOTIATE Begin + first request batch runs in a
-//     bounded worker pool BEFORE the spine consumes them. Work is sharded by
-//     schedd address, so the per-schedd order of NEGOTIATE rounds equals the
-//     submitter-sorted order exactly as in compat mode (which performs the
-//     same prefetch serially -- mirroring the C++, which prefetches RRLs for
-//     every listed submitter each spin, matchmaker.cpp:2561).
+//   - prefetch: each spin, every listed submitter's request list is fetched
+//     in its own NEGOTIATE round that ends right after the fetch, as
+//     Matchmaker::prefetchResourceRequestLists does (matchmaker.cpp): the
+//     list is kept, and the submitter's matches go out later in a second
+//     round. Compat mode prefetches serially in list order; fast mode runs
+//     each schedd's prefetches, in list order, concurrently with the other
+//     schedds'.
 //   - delivery: PERMISSION_AND_AD / REJECTED_WITH_REASON writes are enqueued
-//     to a per-submitter worker goroutine that executes all session I/O in
-//     decision order; the spine moves on to the next decision immediately. A
-//     delivery error marks the session broken and the submitter is MM_ERROR'd
-//     at the next decision point -- identical decisions to compat mode, with
-//     error DETECTION differing in timing only (compat fails the very call,
-//     fast fails the submitter at its next decision).
+//     to the schedd's worker goroutine, which executes all of that schedd's
+//     session I/O in decision order; the spine moves on to the next decision
+//     immediately. A delivery error marks the session broken and the
+//     submitter is MM_ERROR'd at the next decision point -- identical
+//     decisions to compat mode, with error DETECTION differing in timing only
+//     (compat fails the very call, fast fails the submitter at its next
+//     decision).
+//
+// In both modes a schedd has at most one NEGOTIATE round open at a time, on
+// one socket (protocol.Factory caches one per schedd address), so TCP keeps
+// one round's matches ahead of the next round's NEGOTIATE and the schedd
+// builds every request list after the matches before it. The C++ negotiator
+// holds the same invariant with its one blocking socket per schedd.
 package cycle
 
 import (
@@ -36,7 +44,7 @@ import (
 const endTimeout = 30 * time.Second
 
 // subState is one submitter's cycle-lived state: identity, budgets, the
-// current NEGOTIATE round, and (fast mode) its ordered I/O worker.
+// current NEGOTIATE round, and (fast mode) its schedd's ordered I/O worker.
 type subState struct {
 	ad         *classad.ClassAd
 	name       string
@@ -60,13 +68,16 @@ type subState struct {
 	starvation float64       // stamped by calculatePieLeft each spin
 
 	// Current round (owned by the spine; worker closures capture the session
-	// by value so late async ops never race these fields).
+	// by value so late async ops never race these fields). queue and
+	// exhausted are the prefetched request list (the C++ cached
+	// ResourceRequestList); they outlive the prefetch round. exhausted means
+	// the schedd sent NO_MORE_JOBS, so the list is complete.
 	sess      negotiator.ScheddSession
 	sessOpen  bool
 	queue     []*negotiator.Request
 	exhausted bool
 
-	w *subWorker // nil in compat mode
+	w *subWorker // the schedd's worker (runState.ioWorker); nil in compat mode
 
 	// tr is the current round's trace; nil unless the cycle is traced.
 	tr *subTrace
@@ -126,10 +137,14 @@ func (s *subState) runAsync(f func()) {
 	s.w.enqueue(f)
 }
 
-// ensureWorker lazily starts the per-submitter I/O worker (fast mode only).
-func (s *subState) ensureWorker() {
-	if s.w != nil {
-		return
+// ioWorker returns the ordered I/O worker for a schedd address, starting it on
+// first use (fast mode only). Every submitter of that schedd shares it, so the
+// cycle's NEGOTIATE rounds with one schedd run one after another, in decision
+// order, as the C++ negotiator's do on its one socket per schedd
+// (matchmaker.cpp: sockCache is keyed by schedd address).
+func (st *runState) ioWorker(addr string) *subWorker {
+	if w, ok := st.workers[addr]; ok {
+		return w
 	}
 	w := &subWorker{
 		ops:  make(chan func(), 1024),
@@ -141,17 +156,23 @@ func (s *subState) ensureWorker() {
 			f()
 		}
 	}()
-	s.w = w
+	if st.workers == nil {
+		st.workers = make(map[string]*subWorker)
+	}
+	st.workers[addr] = w
+	return w
 }
 
-// stopWorker drains and stops the worker; idempotent.
-func (s *subState) stopWorker() {
-	if s.w == nil {
-		return
+// stopWorkers drains and stops every schedd's worker; idempotent.
+func (st *runState) stopWorkers() {
+	for addr, w := range st.workers {
+		close(w.ops)
+		<-w.done
+		delete(st.workers, addr)
 	}
-	close(s.w.ops)
-	<-s.w.done
-	s.w = nil
+	for _, sub := range st.subs {
+		sub.w = nil
+	}
 }
 
 // subWorker executes session operations strictly in enqueue order.
@@ -162,23 +183,30 @@ type subWorker struct {
 
 func (w *subWorker) enqueue(f func()) { w.ops <- f }
 
-// prefetchSpin opens (or re-opens) every listed submitter's NEGOTIATE round
-// and fetches its first request batch. Compat mode does this serially in
-// list order; fast mode shards by schedd address (preserving per-schedd
-// order) across a pool bounded by PrefetchWorkers.
+// prefetchSpin fetches every listed submitter's first request batch, each in
+// a NEGOTIATE round of its own that ends once the batch is read
+// (Matchmaker::prefetchResourceRequestLists, matchmaker.cpp). Compat mode does
+// this serially in list order; fast mode shards by schedd address, keeping
+// list order within a schedd, across a pool bounded by PrefetchWorkers.
+// NEGOTIATOR_PREFETCH_REQUESTS = false skips it: each submitter's list is
+// then fetched in the round that delivers its matches.
 //
-// In a traced cycle the prefetch is a negotiator.prefetch span, and each round it
-// opens is a negotiator.negotiate span beside it, under the spin's span (ctx).
+// In a traced cycle the prefetch is a negotiator.prefetch span, and each
+// submitter's negotiator.negotiate span starts here, beside it, under the
+// spin's span (ctx). That span covers both of the submitter's rounds this spin.
 func (c *Cycle) prefetchSpin(ctx context.Context, st *runState, subs []*subState) {
+	if c.cfg.DisablePrefetch {
+		return
+	}
 	span := st.tr.startPrefetch(ctx)
-	c.prefetch(ctx, st, subs)
+	c.prefetchAll(ctx, st, subs)
 	st.tr.endPrefetch(span, subs)
 }
 
-func (c *Cycle) prefetch(ctx context.Context, st *runState, subs []*subState) {
+func (c *Cycle) prefetchAll(ctx context.Context, st *runState, subs []*subState) {
 	if c.cfg.CompatMode {
 		for _, sub := range subs {
-			c.beginAndFetch(ctx, st, sub)
+			c.prefetch(ctx, st, sub)
 		}
 		return
 	}
@@ -186,7 +214,7 @@ func (c *Cycle) prefetch(ctx context.Context, st *runState, subs []*subState) {
 	var order []string
 	byAddr := make(map[string][]*subState)
 	for _, sub := range subs {
-		sub.ensureWorker()
+		sub.w = st.ioWorker(sub.scheddAddr)
 		if _, ok := byAddr[sub.scheddAddr]; !ok {
 			order = append(order, sub.scheddAddr)
 		}
@@ -206,7 +234,7 @@ func (c *Cycle) prefetch(ctx context.Context, st *runState, subs []*subState) {
 			defer wg.Done()
 			for _, sub := range list {
 				sem <- struct{}{}
-				c.beginAndFetch(ctx, st, sub)
+				c.prefetch(ctx, st, sub)
 				<-sem
 			}
 		}(list)
@@ -214,14 +242,22 @@ func (c *Cycle) prefetch(ctx context.Context, st *runState, subs []*subState) {
 	wg.Wait()
 }
 
-// beginAndFetch opens one submitter's NEGOTIATE round (Begin + header) and
-// fetches the first request batch, all in session order (so it queues after
-// the previous round's END_NEGOTIATE on the same worker).
-func (c *Cycle) beginAndFetch(ctx context.Context, st *runState, sub *subState) {
+// prefetch runs one submitter's prefetch round: Begin (NEGOTIATE + header),
+// one request batch, then End, all in session order (after the previous
+// round's END_NEGOTIATE on the schedd's worker). It keeps the batch as the
+// submitter's request list. End sends END_NEGOTIATE unless the schedd ended
+// the round with a bare NO_MORE_JOBS, the C++ needsEndNegotiateNow rule
+// (matchmaker_negotiate.cpp ResourceRequestList::tryRetrieve).
+//
+// A failed END_NEGOTIATE does not fail the submitter: the session dropped
+// the socket, and the delivery round dials a new one, as the C++ endNegotiate
+// invalidates the socket but keeps the cached list.
+func (c *Cycle) prefetch(ctx context.Context, st *runState, sub *subState) {
 	if sub.sessOpen {
-		return // already open (defensive; rounds are closed before re-prefetch)
+		return // a delivery round is open (defensive; it is closed before the next prefetch)
 	}
 	hdr := c.headerFor(st, sub)
+	n := c.cfg.RequestListSize
 
 	// In a traced cycle the round's span is on the context the session opens
 	// under, so its handshake carries the round's trace context.
@@ -229,9 +265,8 @@ func (c *Cycle) beginAndFetch(ctx context.Context, st *runState, sub *subState) 
 	sctx := tr.context(ctx)
 
 	var (
-		sess      negotiator.ScheddSession
-		reqs      []*negotiator.Request
-		exhausted bool
+		reqs []*negotiator.Request
+		ok   bool
 	)
 	sub.run(func() {
 		// Every round is a fresh chance: a failed END on the previous round
@@ -251,11 +286,10 @@ func (c *Cycle) beginAndFetch(ctx context.Context, st *runState, sub *subState) 
 			_ = s.Close()
 			return
 		}
-		sess = s
 		if tr != nil {
 			began = time.Now()
 		}
-		r, err := s.FetchRequests(sctx, c.cfg.RequestListSize)
+		r, err := s.FetchRequests(sctx, n)
 		if tr != nil {
 			tr.fetch += time.Since(began)
 			tr.fetches++
@@ -263,19 +297,62 @@ func (c *Cycle) beginAndFetch(ctx context.Context, st *runState, sub *subState) 
 		}
 		if err != nil {
 			sub.setErr(err)
+			_ = s.Close()
+			if tr != nil {
+				tr.readBytes(s)
+			}
 			return
 		}
-		reqs = r
-		exhausted = len(r) == 0
+		_ = s.End(ctx)
+		if tr != nil {
+			tr.readBytes(s)
+		}
+		reqs, ok = r, true
 	})
 	sub.tr = tr
 
-	if sess != nil {
-		sub.sess = sess
-		sub.sessOpen = true
-	}
 	sub.queue = reqs
-	sub.exhausted = exhausted
+	// Fewer than n requests: the schedd sent NO_MORE_JOBS, so the delivery
+	// round must not ask for more (the C++ m_send_end_negotiate).
+	sub.exhausted = ok && len(reqs) < n
+}
+
+// openRound opens the submitter's delivery round (Matchmaker::startNegotiate):
+// a new NEGOTIATE on the schedd's socket that carries this spin's matches and
+// rejections for the prefetched list, and fetches more requests if that list
+// runs out before NO_MORE_JOBS. Fast mode queues the Begin behind the
+// schedd's pending I/O; a failure there fails the submitter at its next
+// decision point, like a failed delivery.
+func (c *Cycle) openRound(ctx context.Context, st *runState, sub *subState) {
+	if !c.cfg.CompatMode {
+		sub.w = st.ioWorker(sub.scheddAddr)
+	}
+	hdr := c.headerFor(st, sub)
+	if sub.tr == nil {
+		// No prefetch started the submitter's span this spin.
+		sub.tr = st.tr.startNegotiate(ctx, sub)
+	}
+	// A fresh dial carries the span's trace context; a kept socket carries none.
+	sctx := sub.tr.context(ctx)
+	s := c.sf.Session(sub.name, sub.scheddName, sub.scheddAddr, sub.ad)
+	sub.sess = s
+	sub.sessOpen = true
+	begin := func() {
+		if err := s.Begin(sctx, hdr); err != nil {
+			sub.setErr(err)
+		}
+	}
+	if c.cfg.DisablePrefetch {
+		// No prefetch round cleared the previous spin's error or the list.
+		sub.queue = nil
+		sub.exhausted = false
+		sub.run(func() {
+			sub.clearErr()
+			begin()
+		})
+		return
+	}
+	sub.runAsync(begin)
 }
 
 // headerFor builds the NEGOTIATE header for one submitter: Owner is the
@@ -402,11 +479,21 @@ func (c *Cycle) sendReject(ctx context.Context, sub *subState, req *negotiator.R
 
 // endRound closes out the submitter's current NEGOTIATE round: END_NEGOTIATE
 // (returning the socket to the warm cache) on the happy path, Close on the
-// broken path. No-op when no round is open. The END travels in session order
-// after any queued deliveries, under its own timeout so cycle teardown never
-// hangs on a dead peer.
+// broken path. With no round open it only ends the submitter's span. The END
+// travels in session order after any queued deliveries, under its own timeout
+// so cycle teardown never hangs on a dead peer.
 func (c *Cycle) endRound(sub *subState, broken bool) {
 	if !sub.sessOpen {
+		// No delivery round (the spin skipped the submitter, or the cycle
+		// halted first): its span, if any, ends here.
+		if tr := sub.tr; tr != nil {
+			sub.tr = nil
+			if broken {
+				tr.note(resultError)
+			}
+			tr.ct.absorb(tr)
+			tr.finish(sub.err())
+		}
 		return
 	}
 	sess := sub.sess

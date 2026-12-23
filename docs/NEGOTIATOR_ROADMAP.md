@@ -27,7 +27,10 @@ exact agreement on all submitters + decay-to-floor) and a fair-share allocation
 differential (same pool under C++ vs Go -> identical slots-per-submitter split).
 Both in `negtest/differential.go` + `integration/negotiator_differential_test.go`,
 pinned to the MVP feature set. Extend it to preemption-on configs to validate #2
-against C++.
+against C++. The replay harness (`integration/negotiator_replay_test.go`,
+`negtest.ReplaySchedd`) compares exact match and reject decisions on fixed
+pools and checks that each negotiator holds one NEGOTIATE session per schedd
+at a time.
 
 _Original brief:_ C++ differential test harness (the oracle).
 
@@ -304,8 +307,9 @@ Smaller cycle-side C++ features, each independent:
 - **Flocking `SubmitterTag` requirement — ✅ DONE.** `KeepSubmitter` now rejects a
   submitter ad missing `SubmitterTag` (matchmaker.cpp:3996; every schedd since
   7.5.4 sets it, often ""), matching the C++ refusal to negotiate an ad without
-  it. The tag was already threaded end-to-end (read in the cycle, keyed in the
-  session cache, echoed on the NEGOTIATE ad); this closes the validation gap.
+  it. The tag was already threaded end-to-end (read in the cycle, echoed on the
+  NEGOTIATE ad); this closes the validation gap. The session cache is keyed by
+  schedd address alone, as the C++ `sockCache` is.
 
 **Where:** `negotiator/cycle`, `negotiator/source`, `negotiator/protocol`.
 

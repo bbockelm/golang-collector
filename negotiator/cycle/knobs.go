@@ -16,6 +16,7 @@ const negotiatorMatchExprPrefix = "NegotiatorMatchExpr"
 // ConfigFromKnobs builds the cycle configuration from HTCondor knobs (design
 // doc section 9, cycle set): NEGOTIATOR_RESOURCE_REQUEST_LIST_SIZE, the
 // NEGOTIATOR_MAX_TIME_PER_* budgets, NEGOTIATOR_GO_COMPAT_MODE,
+// NEGOTIATOR_PREFETCH_REQUESTS,
 // NEGOTIATOR_PRE_JOB_RANK / NEGOTIATOR_POST_JOB_RANK (passed through raw; no
 // baked-in C++ param-table default expression), NEGOTIATOR_USE_SLOT_WEIGHTS,
 // NEGOTIATOR_NAME, NEGOTIATOR_JOB_CONSTRAINT, NEGOTIATOR_ADVERTISE_ACCOUNTING,
@@ -37,6 +38,7 @@ func ConfigFromKnobs(get accountant.KnobGetter) Config {
 		cfg.MaxTimePerSpin = d
 	}
 	cfg.CompatMode = knobBool(get, "NEGOTIATOR_GO_COMPAT_MODE", false)
+	cfg.DisablePrefetch = !knobBool(get, "NEGOTIATOR_PREFETCH_REQUESTS", true)
 	// NEGOTIATOR_OTEL_MAX_CYCLE_SPANS: 0 (or less) keeps only the phase spans.
 	if v, ok := knobInt(get, "NEGOTIATOR_OTEL_MAX_CYCLE_SPANS"); ok {
 		if v <= 0 {

@@ -213,7 +213,8 @@ type ScheddSession interface {
 	// Begin opens (or reuses) the session and sends the NEGOTIATE header.
 	Begin(ctx context.Context, hdr *NegotiateHeader) error
 	// FetchRequests pulls up to n requests (SEND_RESOURCE_REQUEST_LIST, or
-	// SEND_JOB_INFO singles for old schedds). Returns an empty slice at
+	// SEND_JOB_INFO singles for old schedds). It returns fewer than n only
+	// when the schedd sent NO_MORE_JOBS; an empty slice is a bare
 	// NO_MORE_JOBS.
 	FetchRequests(ctx context.Context, n int) ([]*Request, error)
 	// SendMatch delivers PERMISSION_AND_AD (claim secret + enriched slot ad).

@@ -37,6 +37,11 @@ type Config struct {
 	// PrefetchWorkers bounds the concurrent RRL prefetch I/O in fast mode
 	// (default GOMAXPROCS). Ignored in compat mode.
 	PrefetchWorkers int
+	// DisablePrefetch mirrors NEGOTIATOR_PREFETCH_REQUESTS=false: no prefetch
+	// rounds; each submitter's request list is fetched in the round that
+	// delivers its matches, so a schedd sees one NEGOTIATE per submitter per
+	// pie spin instead of two.
+	DisablePrefetch bool
 
 	// TraceMaxSpans is NEGOTIATOR_OTEL_MAX_CYCLE_SPANS: how many round, spin,
 	// prefetch and negotiate spans a traced cycle records (default

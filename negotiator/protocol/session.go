@@ -110,7 +110,7 @@ var _ negotiator.ScheddSession = (*session)(nil)
 // re-dials a fresh authenticated session and re-sends the header.
 func (s *session) Begin(ctx context.Context, hdr *negotiator.NegotiateHeader) error {
 	s.hdr = hdr
-	s.key = cacheKey{addr: s.scheddAddr, tag: hdr.SubmitterTag}
+	s.key = cacheKey{addr: s.scheddAddr}
 	s.exhausted = false
 	s.peerEnded = false
 
@@ -256,8 +256,9 @@ func (s *session) buildHeaderAd() *classad.ClassAd {
 	return ad
 }
 
-// FetchRequests pulls up to n resource requests. An empty slice signals
-// NO_MORE_JOBS (the schedd's cursor is exhausted for this round). On the first
+// FetchRequests pulls up to n resource requests. Fewer than n means the schedd
+// sent NO_MORE_JOBS (its cursor is exhausted for this round); an empty slice
+// is a bare NO_MORE_JOBS. On the first
 // exchange after a warm reuse, an EOF/reset (the far side closed the kept-alive
 // socket) triggers a single transparent re-dial and retry.
 func (s *session) FetchRequests(ctx context.Context, n int) ([]*negotiator.Request, error) {

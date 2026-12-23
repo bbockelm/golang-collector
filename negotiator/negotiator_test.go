@@ -546,8 +546,10 @@ func TestEmbeddedNegotiatorSmoke(t *testing.T) {
 	defer stop()
 
 	// The loopback schedd must receive the match, carrying the claim id from
-	// the store's private ad.
-	if err := sched.WaitRounds(ctx, 1); err != nil {
+	// the store's private ad. The cycle opens two sessions with the schedd:
+	// the prefetch that reads the request list, then the round that delivers
+	// the match.
+	if err := sched.WaitRounds(ctx, 2); err != nil {
 		t.Fatalf("waiting for the first NEGOTIATE round: %v", err)
 	}
 	logs := sched.Logs()

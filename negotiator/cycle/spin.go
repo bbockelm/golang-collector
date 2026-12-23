@@ -154,7 +154,7 @@ func (c *Cycle) spinRound(ctx context.Context, st *runState, ri roundInfo, submi
 			st.stats.Phase3Duration += c.now().Sub(p3)
 		}
 
-		// Prefetch this spin's sessions + first request batches (:2561).
+		// Prefetch this spin's request lists (:2561).
 		pf := c.now()
 		c.prefetchSpin(sctx, st, subs)
 		st.stats.PrefetchDuration += c.now().Sub(pf)
@@ -167,8 +167,8 @@ func (c *Cycle) spinRound(ctx context.Context, st *runState, ri roundInfo, submi
 		halted := false
 		for _, sub := range subs {
 			if halted || ctx.Err() != nil {
-				// The round was halted; the remaining prefetched sessions
-				// still need a clean END_NEGOTIATE.
+				// The round was halted; the remaining submitters have no
+				// open session (their prefetch rounds already ended).
 				if halted {
 					sub.tr.note(resultGroupQuotaMet)
 				} else {
@@ -414,8 +414,7 @@ func (c *Cycle) negotiateOne(ctx context.Context, st *runState, ri roundInfo, su
 		sub.tr.note(skip)
 	}
 
-	// The skip paths never touched the session the prefetch opened; close the
-	// round out either way.
+	// The skip paths open no delivery round; close out any round either way.
 	sub.tr.note(resultName(result))
 	c.endRound(sub, result == mmError)
 	return result
@@ -458,9 +457,7 @@ func (c *Cycle) negotiateSubmitter(ctx context.Context, st *runState, ri roundIn
 	if err := sub.err(); err != nil {
 		return mmError // prefetch already failed
 	}
-	if !sub.sessOpen {
-		return mmError
-	}
+	c.openRound(ctx, st, sub)
 	if sub.tr != nil {
 		sub.tr.negotiated = true
 		sub.tr.limit = submitterLimit

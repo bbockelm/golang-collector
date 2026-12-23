@@ -50,9 +50,9 @@ import (
 //     so a negotiator that moves a submitter to a new socket can have its
 //     next NEGOTIATE read before the old socket's trailing matches; without
 //     the wait, the list would count jobs those matches already took, and the
-//     outcome would depend on goroutine scheduling. The C++ negotiator never
-//     needs the wait (it holds one session per schedd at a time, on one
-//     socket); MaxOpenSessions records how many the negotiator held at once.
+//     outcome would depend on goroutine scheduling. Neither negotiator should
+//     need the wait (both hold one session per schedd at a time, on one
+//     socket); MaxOpenSessions and OwnerWaits record whether one did.
 //   - A negotiate opcode that arrives after the schedd ended the session is
 //     read by the real schedd as the next command, after which it fails to
 //     read a NEGOTIATE header and closes the socket (negotiatorSocketHandler

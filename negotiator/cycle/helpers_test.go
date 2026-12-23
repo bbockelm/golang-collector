@@ -17,7 +17,7 @@ import (
 	"github.com/bbockelm/golang-collector/store"
 )
 
-func testCtx(t *testing.T) context.Context {
+func testCtx(t testing.TB) context.Context {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	t.Cleanup(cancel)
@@ -26,7 +26,7 @@ func testCtx(t *testing.T) context.Context {
 
 // machineAd builds a Machine (slot) ad. The slot-side Requirements enforce the
 // job's resource ask, so unsatisfiable requests reject cleanly.
-func machineAd(t *testing.T, name string, cpus int64) *classad.ClassAd {
+func machineAd(t testing.TB, name string, cpus int64) *classad.ClassAd {
 	t.Helper()
 	addr := "<192.168.0.1:9618?slot=" + name + ">"
 	ad := classad.New()
@@ -74,7 +74,7 @@ func submitterAd(name, scheddName, scheddAddr string, idle int64) *classad.Class
 }
 
 // jobAd builds the representative job ad offered inside a request group.
-func jobAd(t *testing.T, requestCpus int64, extraReq string) *classad.ClassAd {
+func jobAd(t testing.TB, requestCpus int64, extraReq string) *classad.ClassAd {
 	t.Helper()
 	ad := classad.New()
 	ad.InsertAttr("RequestCpus", requestCpus)
@@ -93,7 +93,7 @@ func jobAd(t *testing.T, requestCpus int64, extraReq string) *classad.ClassAd {
 }
 
 // group is a shorthand for a negtest request group of count identical jobs.
-func group(t *testing.T, cluster, autocluster, count int, requestCpus int64, extraReq string) negtest.Group {
+func group(t testing.TB, cluster, autocluster, count int, requestCpus int64, extraReq string) negtest.Group {
 	t.Helper()
 	members := make([]negtest.Job, count)
 	for i := range members {
@@ -112,7 +112,7 @@ func group(t *testing.T, cluster, autocluster, count int, requestCpus int64, ext
 // config and a baselined LastUpdateTime (so the cycle's decay tick does not
 // wipe test-assigned priorities: a first-ever tick spans "all of history" and
 // floors every priority, exactly as a fresh C++ accountant would).
-func newAccountant(t *testing.T) *accountant.Accountant {
+func newAccountant(t testing.TB) *accountant.Accountant {
 	t.Helper()
 	acct, err := accountant.New(accountant.DefaultConfig())
 	if err != nil {
@@ -148,7 +148,7 @@ func (c *capAcct) GetFloor(submitter string) float64 {
 }
 
 // seedStore stores machine + submitter + private ads into a fresh store.
-func seedStore(t *testing.T, ads ...*classad.ClassAd) *store.Store {
+func seedStore(t testing.TB, ads ...*classad.ClassAd) *store.Store {
 	t.Helper()
 	st := store.New()
 	negtest.SeedStore(t, st, ads)
@@ -156,7 +156,7 @@ func seedStore(t *testing.T, ads ...*classad.ClassAd) *store.Store {
 }
 
 // embeddedSource wraps a store in the embedded AdSource.
-func embeddedSource(t *testing.T, st *store.Store) *source.EmbeddedSource {
+func embeddedSource(t testing.TB, st *store.Store) *source.EmbeddedSource {
 	t.Helper()
 	src, err := source.NewEmbedded(st, source.Config{})
 	if err != nil {
@@ -178,7 +178,7 @@ type fixedSource struct {
 	published []*classad.ClassAd
 }
 
-func newFixedSource(t *testing.T, slots []*classad.ClassAd, submitters []*classad.ClassAd, pvts []*classad.ClassAd) *fixedSource {
+func newFixedSource(t testing.TB, slots []*classad.ClassAd, submitters []*classad.ClassAd, pvts []*classad.ClassAd) *fixedSource {
 	t.Helper()
 	for _, s := range slots {
 		source.FixupSlot(s, source.ParseSlotWeight(""))
@@ -215,7 +215,7 @@ func (f *fixedSource) PublishAccountingAds(ctx context.Context, ads []*classad.C
 }
 
 // startSchedd launches a loopback schedd serving the given per-round plans.
-func startSchedd(t *testing.T, ctx context.Context, rounds [][]negtest.Group, opts ...negtest.Option) *negtest.LoopbackSchedd {
+func startSchedd(t testing.TB, ctx context.Context, rounds [][]negtest.Group, opts ...negtest.Option) *negtest.LoopbackSchedd {
 	t.Helper()
 	sched, err := negtest.Start(ctx, rounds, opts...)
 	if err != nil {

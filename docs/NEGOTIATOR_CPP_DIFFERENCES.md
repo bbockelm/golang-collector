@@ -19,7 +19,8 @@ against the slot set, and RPCs matches back — every schedd round-trip stalls t
 whole cycle (`NEGOTIATOR_NUM_THREADS` only parallelizes one `IsAMatch`).
 
 **Go** overlaps the I/O and CPU without changing the decision sequence:
-- concurrent RRL **prefetch** across all schedds (read-only; reserves nothing),
+- concurrent RRL **prefetch** across schedds (read-only; reserves nothing); a
+  schedd's own prefetches run one after another,
 - a **sharded** candidate scan with a deterministic reduce (`Candidate.Better`
   tie-breaks on `ScanIndex`, so N-worker results are byte-identical to serial),
 - **async per-schedd match delivery** off the decision spine.
@@ -179,6 +180,18 @@ it behind `AdSource` so both modes get it.
 These look like quirks but are exact C++ parity; changing them will cause
 divergence:
 
+- **One NEGOTIATE session per schedd, on one socket.** The session cache is
+  keyed by schedd address (C++ `sockCache`), and each schedd's rounds run one
+  after another, in both compat and fast mode. Each pie spin, a submitter gets
+  two rounds: a prefetch round that fetches its request list and ends
+  (END_NEGOTIATE, or nothing after a bare NO_MORE_JOBS), then a delivery round
+  that sends the matches and rejections for that list and fetches more only if
+  the list ran out before NO_MORE_JOBS (`prefetchResourceRequestLists`,
+  `startNegotiate`, `ResourceRequestList::tryRetrieve`). The schedd resolves a
+  delivery round's matches by the request id they carry. With
+  `NEGOTIATOR_PREFETCH_REQUESTS = false` a submitter gets one round per spin.
+  The replay harness (`integration/negotiator_replay_test.go`, "sessions")
+  requires both negotiators to hold at most one session open.
 - **Write-on-read.** `GetPriority`/`GetPriorityFactor` persist the value they
   compute (a fresh submitter's factor; a below-`MinPriority` real priority)
   (Accountant.cpp:320-399). The store must accept writes on read paths.

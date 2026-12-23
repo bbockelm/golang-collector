@@ -27,7 +27,7 @@ import (
 //	├─ negotiator.round                     (one per pie or floor round)
 //	│  └─ negotiator.spin
 //	│     ├─ negotiator.prefetch
-//	│     └─ negotiator.negotiate           (one per submitter round)
+//	│     └─ negotiator.negotiate           (one per submitter: its prefetch and delivery rounds)
 //	└─ negotiator.publish_accounting
 //
 // Rounds, spins, prefetches and negotiate spans count against the cycle's cap
@@ -401,8 +401,9 @@ func (t *cycleTrace) startPrefetch(ctx context.Context) trace.Span {
 	return span
 }
 
-// endPrefetch records the rounds the prefetch opened and ends its span. A round
-// that failed to open ends here, on the spine, since nothing else will end it.
+// endPrefetch records the rounds the prefetch ran and ends its span. A
+// submitter whose prefetch failed has its span ended here, on the spine, since
+// it gets no delivery round to end it.
 func (t *cycleTrace) endPrefetch(span trace.Span, subs []*subState) {
 	if t == nil {
 		return
@@ -415,10 +416,8 @@ func (t *cycleTrace) endPrefetch(span trace.Span, subs []*subState) {
 		}
 		sessions++
 		fetched += tr.fetched
-		if !sub.sessOpen || sub.err() != nil {
+		if sub.err() != nil {
 			failed++
-		}
-		if !sub.sessOpen {
 			sub.tr = nil
 			tr.result = resultBeginFailed
 			t.absorb(tr)
@@ -439,7 +438,7 @@ func (t *cycleTrace) endPrefetch(span trace.Span, subs []*subState) {
 // one, and what the round did, which the spin's and the cycle's totals take in
 // whether or not it has a span. It exists only in a traced cycle.
 //
-// The prefetch fills the begin and first-fetch fields (on the submitter's worker in
+// The prefetch fills the begin and first-fetch fields (on the schedd's worker in
 // fast mode, before the spine reads them); the spine fills the rest; finish runs
 // once, on the worker that ends the round, after the spine is done with it.
 type subTrace struct {
@@ -510,10 +509,13 @@ type wireByter interface {
 	WireBytes() (sent, received uint64)
 }
 
-// readBytes takes the round's wire bytes from sess, when it reports them.
+// readBytes adds sess's wire bytes to the span's, when it reports them: the
+// prefetch round's, then the delivery round's.
 func (tr *subTrace) readBytes(sess negotiator.ScheddSession) {
 	if wb, ok := sess.(wireByter); ok {
-		tr.sent, tr.received = wb.WireBytes()
+		sent, received := wb.WireBytes()
+		tr.sent += sent
+		tr.received += received
 	}
 }
 

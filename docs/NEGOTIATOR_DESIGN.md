@@ -89,9 +89,10 @@ run:
 
 1. **Parallel gather**: machine/submitter/private-ad queries concurrently; in
    embedded mode this is a direct snapshot.
-2. **Concurrent RRL prefetch**: after the submitter list is fixed, open all
-   schedd sessions and prefetch each submitter's resource-request list in
-   parallel (read-only; reserves nothing).
+2. **Concurrent RRL prefetch**: after the submitter list is fixed, prefetch
+   each submitter's resource-request list in a round that ends after the
+   fetch, schedds in parallel and each schedd's submitters in order
+   (read-only; reserves nothing). Matches go out in a second round.
 3. **Deterministic spine**: submitters are negotiated in strict sorted order
    (group order, then effective priority) exactly as C++ does. Within a
    request, the candidate scan over the slot set is sharded across workers with
@@ -357,7 +358,7 @@ job id, and `Name` (slot); the claim id travels as a CEDAR string (optionally
 `"<claim> <extra>..."` for pslot splits). Reject reasons append
 `" |<autocluster>|<cluster>.<proc>|"` when diagnostics are on. Sessions are
 NEGOTIATOR-authorized (schedd registers the handler at NEGOTIATOR/WRITE).
-Socket cache: one warm session per (schedd, submitter-tag), reused across
+Socket cache: one warm session per schedd address, reused across rounds and
 cycles; EOF on the far side simply re-dials next cycle. A fresh dial rides the
 session in the submitter ad's `Capability` when there is one.
 

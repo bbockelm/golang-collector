@@ -99,9 +99,10 @@ func strAttr(s sdktrace.ReadOnlySpan, key string) string {
 // names a submitter, a schedd, an address or a claim id.
 func TestCycleTraceTree(t *testing.T) {
 	for _, mode := range []struct {
-		name   string
-		compat bool
-	}{{"compat", true}, {"fast", false}} {
+		name       string
+		compat     bool
+		noPrefetch bool
+	}{{"compat", true, false}, {"fast", false, false}, {"compat-no-prefetch", true, true}, {"fast-no-prefetch", false, true}} {
 		t.Run(mode.name, func(t *testing.T) {
 			ctx := testCtx(t)
 			rec := tracingtest.Install(t)
@@ -136,6 +137,7 @@ func TestCycleTraceTree(t *testing.T) {
 			cf := newCountingFactory(tracedFactory())
 			cfg := DefaultConfig()
 			cfg.CompatMode = mode.compat
+			cfg.DisablePrefetch = mode.noPrefetch
 			cfg.ConsiderPreemption = false
 			cfg.NegotiatorName = "negotiator@test"
 			cyc, err := New(embeddedSource(t, seedStore(t, ads...)), acct, cf, cfg)
@@ -157,6 +159,10 @@ func TestCycleTraceTree(t *testing.T) {
 			root := roots[0]
 			if root.Parent().IsValid() {
 				t.Error("the cycle span has a parent")
+			}
+			// A submitter the spin skips gets no delivery round; its span still ends.
+			if started, ended := len(rec.Started()), len(rec.Ended()); started != ended {
+				t.Errorf("%d spans started, %d ended", started, ended)
 			}
 			wantMode := "fast"
 			if mode.compat {
@@ -191,7 +197,13 @@ func TestCycleTraceTree(t *testing.T) {
 			tree.requireParents(t, SpanSignificantAttrs, SpanCycle)
 			tree.requireParents(t, SpanRound, SpanCycle)
 			tree.requireParents(t, SpanSpin, SpanRound)
-			tree.requireParents(t, SpanPrefetch, SpanSpin)
+			if mode.noPrefetch {
+				if n := len(tree.named(SpanPrefetch)); n != 0 {
+					t.Errorf("%d prefetch spans with prefetch off", n)
+				}
+			} else {
+				tree.requireParents(t, SpanPrefetch, SpanSpin)
+			}
 			tree.requireParents(t, SpanNegotiate, SpanSpin)
 			tree.requireParents(t, SpanPublish, SpanCycle)
 

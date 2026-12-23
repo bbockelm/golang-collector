@@ -125,6 +125,10 @@ type runState struct {
 	// reads and the commit path increments (roadmap #3).
 	limits *concurrencyTracker
 
+	// workers are the fast-mode I/O workers, one per schedd address (see
+	// ioWorker). Spine-owned.
+	workers map[string]*subWorker
+
 	// Group context (nil tree = flat pool).
 	tree        *negotiator.GroupNode
 	nameMap     map[string]*negotiator.GroupNode
@@ -421,12 +425,10 @@ func (c *Cycle) belowFloor(subs []*subState) []*subState {
 	return out
 }
 
-// drainWorkers stops every per-submitter delivery worker and waits for the
-// queued I/O to finish.
+// drainWorkers stops every per-schedd I/O worker and waits for the queued I/O
+// to finish.
 func (c *Cycle) drainWorkers(st *runState) {
-	for _, sub := range st.subs {
-		sub.stopWorker()
-	}
+	st.stopWorkers()
 }
 
 // slotWeightOf mirrors Accountant::GetSlotWeight (Accountant.cpp:2082) with
