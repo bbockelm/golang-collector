@@ -180,6 +180,37 @@ func bufferedStore(t *testing.T) *store.BufferedBackend {
 	return b
 }
 
+// updateSignal is a BufferedBackend that reports each update it has taken. An
+// UPDATE_*_AD is not acknowledged, so a test waits on it before querying; a query
+// would flush the buffer, and with it the flush the test means to observe.
+type updateSignal struct {
+	*store.BufferedBackend
+	updated chan struct{}
+}
+
+func signalUpdates(b *store.BufferedBackend) *updateSignal {
+	return &updateSignal{BufferedBackend: b, updated: make(chan struct{}, 16)}
+}
+
+func (u *updateSignal) UpdateOldText(ctx context.Context, t store.AdType, text string) error {
+	err := u.BufferedBackend.UpdateOldText(ctx, t, text)
+	u.updated <- struct{}{}
+	return err
+}
+
+// wait blocks until the backend has taken n more updates.
+func (u *updateSignal) wait(t *testing.T, n int) {
+	t.Helper()
+	timeout := time.After(10 * time.Second)
+	for range n {
+		select {
+		case <-u.updated:
+		case <-timeout:
+			t.Fatal("timed out waiting for the collector to store an update")
+		}
+	}
+}
+
 // clientSpan starts the caller's span, the root of the trace a traced command joins.
 func clientSpan(ctx context.Context) (context.Context, trace.Span) {
 	return tracing.Start(ctx, "test.client", trace.SpanKindClient)
@@ -377,7 +408,7 @@ func runTracedQuery(t *testing.T, ctx context.Context, addr string, sec *securit
 // flush is the query's child.
 func TestTracedQueryNestsUnderServerSpan(t *testing.T) {
 	user := fsIdentity(t)
-	b := bufferedStore(t)
+	b := signalUpdates(bufferedStore(t))
 	hc := hookConfig(user)
 	addr, stop := startTracedCollector(t, b, fsSec(), nil, &hc)
 	defer stop()
@@ -386,6 +417,7 @@ func TestTracedQueryNestsUnderServerSpan(t *testing.T) {
 	if err := htcondor.NewCollector(addr).Advertise(ctx, cedarStartdAd(t, cedarAdName), &htcondor.AdvertiseOptions{Command: commands.UPDATE_STARTD_AD}); err != nil {
 		t.Fatal(err)
 	}
+	b.wait(t, 1)
 
 	rec := tracingtest.Install(t)
 	cctx, cspan := clientSpan(ctx)
@@ -415,7 +447,7 @@ func TestTracedQueryNestsUnderServerSpan(t *testing.T) {
 // before it) is its plain child rather than a link.
 func TestTracedAckUpdate(t *testing.T) {
 	user := fsIdentity(t)
-	b := bufferedStore(t)
+	b := signalUpdates(bufferedStore(t))
 	hc := hookConfig(user)
 	addr, stop := startTracedCollector(t, b, fsSec(), nil, &hc)
 	defer stop()
@@ -426,6 +458,7 @@ func TestTracedAckUpdate(t *testing.T) {
 	if err := col.Advertise(htcondor.WithSecurityConfig(ctx, fsSec()), cedarStartdAd(t, "zz-other@zz-host.example"), &htcondor.AdvertiseOptions{Command: commands.UPDATE_STARTD_AD}); err != nil {
 		t.Fatal(err)
 	}
+	b.wait(t, 1)
 
 	rec := tracingtest.Install(t)
 	cctx, cspan := clientSpan(htcondor.WithSecurityConfig(ctx, tracingClientSec(fsSec())))
@@ -465,16 +498,23 @@ func TestTracedInvalidate(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	waitUntil(t, "the updates to be stored", func() bool { return mustLen(t, st, store.StartdAd) == 3 })
 
 	rec := tracingtest.Install(t)
 	sec := tracingClientSec(fsSec())
-	for _, ad := range []string{
-		`[MyType="Query"; TargetType="Machine"; Name="` + cedarAdName + `"; MyAddress="<192.0.2.1:9618>"]`,
-		`[MyType="Query"; TargetType="Machine"; Requirements = Note == "` + cedarSecretValue + `" && Name =!= "` + cedarConstraintVal + `"]`,
+	// An invalidation is not acknowledged either: wait for each to apply, or the
+	// constraint can remove all three before the key removes its one.
+	for _, inv := range []struct {
+		ad   string
+		left int
+	}{
+		{`[MyType="Query"; TargetType="Machine"; Name="` + cedarAdName + `"; MyAddress="<192.0.2.1:9618>"]`, 2},
+		{`[MyType="Query"; TargetType="Machine"; Requirements = Note == "` + cedarSecretValue + `" && Name =!= "` + cedarConstraintVal + `"]`, 0},
 	} {
 		cctx, cspan := clientSpan(ctx)
-		sendInvalidate(t, cctx, addr, sec, commands.INVALIDATE_STARTD_ADS, mustAd(t, ad))
+		sendInvalidate(t, cctx, addr, sec, commands.INVALIDATE_STARTD_ADS, mustAd(t, inv.ad))
 		cspan.End()
+		waitUntil(t, "the invalidation to apply", func() bool { return mustLen(t, st, store.StartdAd) == inv.left })
 	}
 	stop()
 	if n := mustLen(t, st, store.StartdAd); n != 0 {
@@ -548,7 +588,8 @@ func TestUntrustedContextDoesNotParent(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			hc := hookConfig(tc.peers...)
-			addr, stop := startTracedCollector(t, store.New(), tc.server, nil, &hc)
+			st := store.New()
+			addr, stop := startTracedCollector(t, st, tc.server, nil, &hc)
 			defer stop()
 			rec := tracingtest.Install(t)
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -559,6 +600,7 @@ func TestUntrustedContextDoesNotParent(t *testing.T) {
 			if err := htcondor.NewCollector(addr).Advertise(cctx, cedarStartdAd(t, cedarAdName), &htcondor.AdvertiseOptions{Command: commands.UPDATE_STARTD_AD}); err != nil {
 				t.Fatal(err)
 			}
+			waitUntil(t, "the update to be stored", func() bool { return mustLen(t, st, store.StartdAd) == 1 })
 			n := runTracedQuery(t, cctx, addr, tracingClientSec(tc.client()), commands.QUERY_STARTD_ADS, mustAd(t, `[MyType="Query"; TargetType="Machine"]`))
 			cspan.End()
 			stop()

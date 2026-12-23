@@ -10,6 +10,7 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
 
+	"github.com/bbockelm/golang-collector/store"
 	"github.com/bbockelm/golang-collector/tracing"
 	"github.com/bbockelm/golang-collector/tracing/tracingtest"
 )
@@ -25,7 +26,7 @@ const (
 // table, shape of the query and what it sent are recorded, and neither the constraint
 // nor any ad value is.
 func TestQuerySpan(t *testing.T) {
-	_, addr, stop := startCollector(t)
+	st, addr, stop := startCollector(t)
 	defer stop()
 
 	ctx, cancel := context.WithTimeout(htcondor.WithSecurityConfig(context.Background(), plaintextSec()), 10*time.Second)
@@ -39,6 +40,7 @@ func TestQuerySpan(t *testing.T) {
 			t.Fatalf("advertise: %v", err)
 		}
 	}
+	waitUntil(t, "the updates to be stored", func() bool { return mustLen(t, st, store.StartdAd) == 2 })
 
 	rec := tracingtest.Install(t)
 	queryAd := mustAd(t, `[MyType="Query"; TargetType="Machine"; Requirements = Cpus > 4 && Note =!= "`+traceConstraintMarker+`"; Projection = "Name Cpus Note"]`)
@@ -89,9 +91,12 @@ func TestQuerySpan(t *testing.T) {
 // TestMultiQuerySpan checks that QUERY_MULTIPLE_ADS records one collector.query span
 // with a collector.query.table child per target type, each with its own counts.
 func TestMultiQuerySpan(t *testing.T) {
-	_, addr, stop := startCollector(t)
+	st, addr, stop := startCollector(t)
 	defer stop()
 	advertiseMultiQueryFixture(t, addr)
+	waitUntil(t, "the updates to be stored", func() bool {
+		return mustLen(t, st, store.StartdAd) == 2 && mustLen(t, st, store.SubmitterAd) == 1
+	})
 
 	rec := tracingtest.Install(t)
 	queryAd := mustAd(t, `[MyType="Query"; TargetType="Submitter,Machine"; MachineRequirements = Cpus > 5; MachineProjection="Name MyType"]`)

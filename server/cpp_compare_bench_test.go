@@ -236,7 +236,14 @@ func TestCppCollectorInterop(t *testing.T) {
 		}
 	}
 
-	got, err := col.QueryAds(ctx, "Machine", `regexp("^multi@", Name)`)
+	// UPDATE_STARTD_AD is not acknowledged, and the collector reads the later ads
+	// off the shared socket after AdvertiseMultiple returns; poll.
+	var got []*classad.ClassAd
+	var err error
+	waitFor(5*time.Second, func() bool {
+		got, err = col.QueryAds(ctx, "Machine", `regexp("^multi@", Name)`)
+		return err == nil && len(got) == 3
+	})
 	if err != nil {
 		t.Fatalf("query: %v", err)
 	}

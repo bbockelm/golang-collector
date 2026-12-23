@@ -63,8 +63,8 @@ func TestQueryProjectionPushdownRPC(t *testing.T) {
 		t.Fatalf("advertise: %v", err)
 	}
 
-	got := runQuery(t, addr, commands.QUERY_STARTD_ADS,
-		mustAd(t, `[MyType="Query"; TargetType="Machine"; Requirements=true; Projection="Name Cpus"]`))
+	got := pollQuery(t, addr, commands.QUERY_STARTD_ADS,
+		mustAd(t, `[MyType="Query"; TargetType="Machine"; Requirements=true; Projection="Name Cpus"]`), 1)
 	if len(got) != 1 {
 		t.Fatalf("got %d ads, want 1", len(got))
 	}
