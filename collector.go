@@ -11,7 +11,7 @@
 //
 //	c, err := collector.New(collector.Config{Security: sec})
 //	if err != nil { ... }
-//	stop := c.StartBackground(ctx)   // dictionary retrain + ad expiry
+//	stop := c.StartBackground(ctx)   // dictionary retrain, ad expiry, own Collector ad
 //	defer stop()
 //
 //	// standalone:
@@ -98,6 +98,12 @@ type Config struct {
 	// When embedding via RegisterOn, set the authorizer on the host server instead.
 	Authorizer func(perm, peerAddr, user string) bool
 
+	// SelfAd, if set, makes StartBackground publish the collector's own Collector
+	// ad into its store and refresh it every SelfAd.Interval, as the C++ collector
+	// does; stopping the background work withdraws it. Optional; nil publishes
+	// none.
+	SelfAd *SelfAdConfig
+
 	// Logger for operational logging (default slog.Default()).
 	Logger *slog.Logger
 }
@@ -111,6 +117,7 @@ type Collector struct {
 	store store.Backend
 	fwd   *server.Forwarder
 	srv   *cedarserver.Server
+	self  *selfAd // nil when Config.SelfAd is unset
 }
 
 // New creates a Collector with an empty store and its protocol handlers registered
@@ -126,6 +133,9 @@ func New(cfg Config) (*Collector, error) {
 	if cfg.Logger == nil {
 		cfg.Logger = slog.Default()
 	}
+	if cfg.SelfAd != nil && cfg.SelfAd.Name == "" {
+		return nil, fmt.Errorf("collector: SelfAd.Name is required")
+	}
 	st := cfg.Backend
 	if st == nil {
 		st = store.New()
@@ -135,6 +145,9 @@ func New(cfg Config) (*Collector, error) {
 		log:   cfg.Logger,
 		store: st,
 		fwd:   server.NewForwarder(cfg.ViewHosts, cfg.Security),
+	}
+	if cfg.SelfAd != nil {
+		c.self = &selfAd{cfg: *cfg.SelfAd}
 	}
 	c.srv = cedarserver.New(cfg.Security)
 	if cfg.Authorizer != nil {
@@ -158,9 +171,10 @@ func (c *Collector) RegisterOn(cs *cedarserver.Server) {
 }
 
 // StartBackground starts the configured background maintenance -- periodic
-// dictionary retraining and ad expiry -- under ctx, and returns a function that
-// stops it (and waits for the loops to exit). It is a no-op with both intervals
-// unset. Safe to call once.
+// dictionary retraining, ad expiry and the collector's own ad (Config.SelfAd) --
+// under ctx, and returns a function that stops it (and waits for the loops to
+// exit), then withdraws the collector's own ad from the store. It is a no-op with
+// all of them unset. Safe to call once.
 func (c *Collector) StartBackground(ctx context.Context) func() {
 	// Startup expiry sweep: a persistent backend reloads the ads a prior run left
 	// behind, some of which went stale while the collector was down. Prune them
@@ -188,6 +202,23 @@ func (c *Collector) StartBackground(ctx context.Context) func() {
 		wg.Add(1)
 		go func() { defer wg.Done(); c.expireLoop(loopCtx) }()
 		stops = append(stops, func() { cancel(); wg.Wait() })
+	}
+	if c.self != nil {
+		loopCtx, cancel := context.WithCancel(ctx)
+		var wg sync.WaitGroup
+		wg.Add(1)
+		go func() { defer wg.Done(); c.selfAdLoop(loopCtx) }()
+		stops = append(stops, func() {
+			cancel()
+			wg.Wait()
+			// The C++ collector's ad dies with its in-memory table; a persistent or
+			// shared backend would keep it, so withdraw it explicitly.
+			wctx, wcancel := context.WithTimeout(context.Background(), selfAdWithdrawTimeout)
+			defer wcancel()
+			if err := c.self.withdraw(wctx, c.store); err != nil {
+				c.log.Warn("collector: withdrawing own collector ad failed", "error", err)
+			}
+		})
 	}
 	return func() {
 		for i := len(stops) - 1; i >= 0; i-- {

@@ -141,6 +141,14 @@ ALLOW_ADMINISTRATOR = %[2]s@* condor@* condor_pool@*
 	}
 	t.Logf("condor_status -any via the Go collector:\n%s", out)
 
+	// The collector lists its own Collector ad, as the C++ collector does.
+	out = runCondor(t, h.GetConfigFile(), 30*time.Second, "condor_status", "-collector", "-af", "MyType", "CollectorIpAddr", "CondorVersion")
+	if fields := strings.Fields(out); len(fields) < 3 || fields[0] != "Collector" || !strings.HasPrefix(fields[1], "<") || !strings.HasPrefix(fields[2], "$CondorVersion:") {
+		dumpLog(t, filepath.Join(logDir, "CollectorLog"))
+		t.Fatalf("condor_status -collector -af MyType CollectorIpAddr CondorVersion = %q, want the collector's own ad", out)
+	}
+	t.Logf("condor_status -collector via the Go collector:\n%s", runCondor(t, h.GetConfigFile(), 30*time.Second, "condor_status", "-collector"))
+
 	// condor_ping (DC_SEC_QUERY) answers each level as the C++ schedd does under
 	// the same policy.
 	checkPingLevels(t, h.GetConfigFile(), h.GetCollectorAddr(), locateWithRetry(t, ctx, col, "Schedd", 10*time.Second))
