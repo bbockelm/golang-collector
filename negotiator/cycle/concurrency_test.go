@@ -177,9 +177,6 @@ func runConcurrency(t *testing.T, seed int64, compat bool) runOutcome {
 // pre-scan function of (request limits, live usage view), evaluated on the
 // single Match spine, so sharding cannot perturb it.
 func TestConcurrencyDeterminismCompatFast(t *testing.T) {
-	if testing.Short() {
-		t.Skip("short mode")
-	}
 	sawReject := false
 	for iter := 0; iter < 12; iter++ {
 		seed := int64(7000 + iter)
