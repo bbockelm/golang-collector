@@ -1,6 +1,7 @@
 package accountant
 
 import (
+	"math"
 	"testing"
 
 	"github.com/PelicanPlatform/classad/classad"
@@ -334,5 +335,32 @@ func TestNegotiateDeterministic(t *testing.T) {
 				t.Fatalf("run %d: order[%d] %q != %q", i, j, res.order[j], wantOrder[j])
 			}
 		}
+	}
+}
+
+// HTCONDOR-4152: with surplus on, maxdelta is computed from Allocated, so when
+// every group's usage already covers its allocation (here the submitter ad
+// undercounts running jobs, as after a schedd reconnect) maxdelta is 0. A
+// group still under its quota must negotiate for that quota, not NaN.
+func TestMaxDeltaZeroUnderQuota(t *testing.T) {
+	for _, weighted := range []bool{false, true} {
+		cfg := cfgWith([]string{"a"}, func(c *GroupConfig) {
+			c.GroupQuota = map[string]float64{"a": 10}
+			c.GroupAcceptSurplus = map[string]bool{"a": true}
+			c.MaxAllocationRounds = 1
+			c.ConsiderPreemption = true
+			c.UsingWeightedSlots = weighted
+		})
+		ads := []*classad.ClassAd{subAd("a.u@d", 3, 0)}
+		usage := mapUsage(map[string]float64{"a": 5})
+		res := runNegotiate(t, cfg, ads, 20, usage)
+		if res.count["a"] != 1 {
+			t.Fatalf("weighted=%v: group a negotiated %d times, want 1", weighted, res.count["a"])
+		}
+		// gApprox lets NaN through; check it explicitly.
+		if got := res.limit["a"]; math.IsNaN(got) {
+			t.Fatalf("weighted=%v: group a limit is NaN, want 10", weighted)
+		}
+		gApprox(t, "a limit", res.limit["a"], 10)
 	}
 }

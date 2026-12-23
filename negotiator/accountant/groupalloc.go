@@ -527,9 +527,17 @@ func NegotiateAllGroups(root *negotiator.GroupNode, totalQuota float64, cfg Grou
 
 				target := math.Max(g.Allocated, g.Quota)
 				delta := math.Max(0, target-g.Usage)
+				// maxdelta comes from Allocated alone when surplus is on, but
+				// target may be the larger Quota, so delta > 0 does not imply
+				// maxdelta > 0. When every group has Allocated <= Usage,
+				// maxdelta == n == 0 and n/maxdelta is NaN (HTCONDOR-4152).
+				fraction := 1.0
+				if maxdelta > 0 {
+					fraction = n / maxdelta
+				}
 				var slots float64
 				if delta > 0 {
-					slots = g.Usage + delta*(n/maxdelta)
+					slots = g.Usage + delta*fraction
 				} else {
 					slots = target
 				}
