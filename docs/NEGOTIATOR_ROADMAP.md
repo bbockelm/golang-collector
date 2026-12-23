@@ -129,7 +129,7 @@ tracks). The match-ad enrichment already sets `MatchedConcurrencyLimits`.
 
 Delivered: a ClassAdLog format adapter (`accountant/import.go`) parsing the C++
 transaction journal (opcodes 101-107, commit/abort/truncation semantics) into
-the native store; `Config.ImportFrom` + `cmd -import`/`ACCOUNTANT_IMPORT_LOG`
+the accountant store; `Config.ImportFrom` + `cmd -import`/`ACCOUNTANT_IMPORT_LOG`
 with a one-shot idempotency guard (imports only when the native store has no
 Customer records). C++ attr names map verbatim.
 

@@ -201,6 +201,12 @@ type over TCP (no `CONDOR_VIEW_CLASSAD_TYPES` needed on the Go side). Note the C
 | `ENABLE_CCB_SERVER` | Run an embedded CCB server on the collector's command socket. Default `True`, as in the C++ collector; set `False` to turn it off. The collector then advertises the minimum HTCondor version for CCB streaming (private-to-private) requests, cedar's `ccb.StreamingMinVersion`, in its security handshake. |
 | `NEGOTIATOR_EMBEDDED` | Run the negotiator inside `htc-collector` (reads the store directly). |
 | `NEGOTIATOR_WAKE_ON_NEW_SUBMITTER` | Start a negotiation cycle early (subject to `NEGOTIATOR_CYCLE_DELAY` and `NEGOTIATOR_MIN_INTERVAL`) when a submitter newly has idle jobs, without waiting for a schedd's `RESCHEDULE`. Default `True`. Embedded and standalone; the standalone `htc-negotiator` needs `htc-collector` as its collector. See [docs/NEGOTIATOR_CPP_DIFFERENCES.md](docs/NEGOTIATOR_CPP_DIFFERENCES.md#6-new-submitters-start-a-cycle-without-a-reschedule). |
+| `ACCOUNTANT_STORE` | Where the negotiator keeps its accountant state (priorities, usage, matched resources): `embedded` (default), a single-shard collection under `ACCOUNTANT_DB_PATH`; or `db`, a table in an HTCondorDB. In `db` mode the embedded negotiator starts negotiating once the table loads; the collector does not wait for it. |
+| `ACCOUNTANT_DB_PATH` | `embedded` accountant store directory. Default `$(SPOOL)/accountant`. One process opens it at a time. |
+| `ACCOUNTANT_DB_TABLE` | `db` accountant store: the table. Default `Accountant`. |
+| `ACCOUNTANT_DB_HOST` / `ACCOUNTANT_DB_ADDRESS_FILE` | `db` accountant store: the database's address, else the file holding it (default `HTCONDORDB_ADDRESS_FILE`, else `$(LOG)/.htcondordb_address`). |
+| `ACCOUNTANT_IMPORT_LOG` | A C++ negotiator's `Accountantnew.log`, imported once into an accountant store that has no submitter records. |
+| `ACCOUNTANT_DATABASE_FILE` | The JSON-lines accountant log of an earlier Go negotiator, imported once into an accountant store that has no submitter records; read only when set in the configuration, else `$(SPOOL)/GoAccountant.log` if present. Nothing writes it. |
 | `COLLECTOR_METRICS_ADDRESS` / `-metrics` | Serve Prometheus metrics at `/metrics`. |
 | `COLLECTOR_UPDATE_INTERVAL` | Ad expiry sweep interval. |
 | `COLLECTOR_DICT_RETRAIN_INTERVAL`, `COLLECTOR_DICT_SAMPLE_SIZE` | Compression-dictionary retraining cadence and sample size. |

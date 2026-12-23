@@ -80,16 +80,19 @@ ad (`NEGOTIATOR_WAKE_ON_NEW_SUBMITTER`).
 ```
 NEGOTIATOR_EMBEDDED = true
 DAEMON_LIST = MASTER, COLLECTOR
-ACCOUNTANT_DATABASE_FILE = $(SPOOL)/GoAccountant.log
+ACCOUNTANT_STORE = embedded
+ACCOUNTANT_DB_PATH = $(SPOOL)/accountant
 ```
 
 - `DAEMON_LIST` drops `NEGOTIATOR`, which the image's `ROLE : CentralManager`
   lists.
-- `ACCOUNTANT_DATABASE_FILE` keeps the Go accountant's file apart from
-  condor_negotiator's `$(SPOOL)/Accountantnew.log`: the formats differ. The
-  embedded negotiator does not import `Accountantnew.log`, so accumulated
-  usage and priority factors start fresh; going back to condor_negotiator
-  resumes from `Accountantnew.log` as it was at the cutover.
+- The accountant's state is a collection in `$(SPOOL)/accountant`, apart from
+  condor_negotiator's `$(SPOOL)/Accountantnew.log`. Both settings are the
+  defaults. `ACCOUNTANT_STORE = db` keeps it in an HTCondorDB table instead.
+  The rehearsal imports nothing, so accumulated usage and priority factors
+  start fresh; `ACCOUNTANT_IMPORT_LOG = $(SPOOL)/Accountantnew.log` would
+  carry them over once. Going back to condor_negotiator resumes from
+  `Accountantnew.log` as it was at the cutover.
 - `pre-exec.sh` stays: the collector, which now writes the accounting, runs as
   `condor`.
 - `NEGOTIATOR_INTERVAL` can stay at its default; the rehearsal sets 600 only

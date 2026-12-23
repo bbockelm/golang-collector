@@ -183,15 +183,16 @@ mirrored; our store is native Go, not the C++ ClassAdLog — import is deferred)
 - HGQ path only when > 1 group; flat pools use the traditional single-root path.
 
 ### 3.4 State store
-Native Go persistent store (Phase 1): a transaction-logged map of records in
-three namespaces mirroring the C++ keys — `Accountant.` (singleton:
+One table of ClassAd records (a single-shard collection by default, or an
+HTCondorDB table; `ACCOUNTANT_STORE`), committed one transaction per changing
+operation, in three namespaces mirroring the C++ keys — `Accountant.` (singleton:
 `LastUpdateTime`), `Customer.<name>` (per submitter/group: `Priority`,
 `PriorityFactor`, `ResourcesUsed`, `WeightedResourcesUsed`,
 `HierWeightedResourcesUsed`, `UnchargedTime`, `WeightedUnchargedTime`,
 `AccumulatedUsage`, `WeightedAccumulatedUsage`, `BeginUsageTime`,
 `LastUsageTime`, `Ceiling`, `Floor`), `Resource.<startd@ip>` (per match:
 `RemoteUser`, `SlotWeight`, `StartTime`). Keeping the C++ key/attr shape makes
-the deferred `Accountantnew.log` importer a pure format adapter.
+the `Accountantnew.log` importer a pure format adapter.
 
 ### 3.5 Userprio protocol (RegisterOn surface)
 Command ints already in `cedar/commands`: GET_PRIORITY(451),
@@ -452,8 +453,10 @@ C++-side confirmation (matchmaker.cpp:3958-4125, matchmaker_negotiate.cpp):
 Accounting: `PRIORITY_HALFLIFE` (86400), `DEFAULT_PRIO_FACTOR` (1000),
 `NICE_USER_PRIO_FACTOR` (1e10), `REMOTE_PRIO_FACTOR` (1e7),
 `ACCOUNTANT_LOCAL_DOMAIN` (""), `NEGOTIATOR_USE_SLOT_WEIGHTS` (true),
-`NEGOTIATOR_DISCOUNT_SUSPENDED_RESOURCES` (false), `ACCOUNTANT_DATABASE_FILE`
-($(SPOOL)/Accountantnew.log — native format initially).
+`NEGOTIATOR_DISCOUNT_SUSPENDED_RESOURCES` (false), `ACCOUNTANT_STORE`
+(embedded), `ACCOUNTANT_DB_PATH` ($(SPOOL)/accountant), `ACCOUNTANT_DB_TABLE`
+(Accountant), `ACCOUNTANT_IMPORT_LOG` and `ACCOUNTANT_DATABASE_FILE` (one-shot
+imports of a C++ and an earlier Go accountant log).
 Groups: `GROUP_NAMES`, `GROUP_QUOTA_<g>`, `GROUP_QUOTA_DYNAMIC_<g>`,
 `GROUP_PRIO_FACTOR_<g>`, `GROUP_ACCEPT_SURPLUS[_<g>]` (false),
 `GROUP_AUTOREGROUP[_<g>]` (false), `GROUP_SORT_EXPR` (default expr),
