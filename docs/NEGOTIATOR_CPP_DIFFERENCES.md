@@ -116,6 +116,46 @@ it behind `AdSource` so both modes get it.
 
 ---
 
+## 6. New submitters start a cycle without a RESCHEDULE
+
+**C++** starts a cycle early only on `RESCHEDULE`, which a schedd sends after
+a submit that brings idle jobs to a schedd that had none
+(`Scheduler::endSubmitTransaction` -> `needReschedule` -> `timeout`, which
+first re-advertises the submitter ads, then `sendReschedule`). A schedd sends
+none when `SCHEDD_SEND_RESCHEDULE = false`, and a flocking schedd's
+`RESCHEDULE` reaches a flock negotiator only if that negotiator authorizes it
+at `DAEMON`. Otherwise new work waits for `NEGOTIATOR_INTERVAL`.
+
+**Go** (`NEGOTIATOR_WAKE_ON_NEW_SUBMITTER`, default `True`) also watches the
+collector's submitter ads and starts a cycle when a submitter newly has idle
+jobs: one not seen before with `IdleJobs > 0`, or one whose `IdleJobs` goes
+from 0 (or absent) to more. The `NEGOTIATOR_CYCLE_DELAY` and
+`NEGOTIATOR_MIN_INTERVAL` guards still apply, and it shares `RESCHEDULE`'s
+one-pending-cycle signal, so a burst of new submitters (and `RESCHEDULE`s)
+starts one cycle. It does not wake for:
+
+- a refresh of a submitter that already had idle jobs (every schedd
+  re-advertises each `SCHEDD_INTERVAL`);
+- a submitter the cycle would skip: outside `NEGOTIATOR_SUBMITTER_CONSTRAINT`,
+  `SkipMatchmaking`, or missing `ScheddIpAddr` / `SubmitterTag`;
+- the submitters already in the collector when the watch starts.
+
+Embedded, it watches the collector's store. Standalone, it subscribes with
+the `WatchAds` command, which `htc-collector` serves; a C++ collector does
+not (it logs each attempt as an unregistered command), so `htc-negotiator`
+logs one line, retries at most every 15 minutes, and otherwise behaves like
+the C++ negotiator.
+
+**Implication:** the trigger is the submitter ad, not the submit. A C++ schedd
+re-advertises its submitter ads at once only when it had no idle jobs before
+the submit (subject to `SCHEDD_MIN_INTERVAL`); a new user on a schedd that
+already has idle jobs appears at the next `SCHEDD_INTERVAL` (default 300s).
+After an in-memory collector restarts, submitters re-advertising over the
+first `SCHEDD_INTERVAL` are new to it, so cycles run every
+`NEGOTIATOR_CYCLE_DELAY` while they arrive.
+
+---
+
 ## Smaller differences (worth knowing, unlikely to bite)
 
 - **Direct modular queries ARE handled.** A modern `condor_userprio -modular` /

@@ -17,6 +17,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/htcondor/cedar/commands"
 	"github.com/htcondor/cedar/security"
@@ -214,6 +215,26 @@ func run() error {
 	// The negotiation-cycle timer (first cycle immediately) and the
 	// NegotiatorAd publisher.
 	defer neg.StartBackground(ctx)()
+
+	// NEGOTIATOR_WAKE_ON_NEW_SUBMITTER: start a cycle early when a submitter
+	// newly has idle jobs, as a schedd's RESCHEDULE would (flocking schedds
+	// send none to a negotiator that does not authorize them at DAEMON). It
+	// needs the collector's WatchAds command, which htc-collector serves; a
+	// C++ collector does not (it logs each attempt as an UNREGISTERED
+	// COMMAND), so the watcher logs that once and retries at most every 15
+	// minutes.
+	if cfg.GetBool("NEGOTIATOR_WAKE_ON_NEW_SUBMITTER", true) {
+		dw, err := source.NewDemandWatcher(src.SubmitterWatch(), source.DemandConfig{
+			SubmitterConstraint: configString(cfg, "NEGOTIATOR_SUBMITTER_CONSTRAINT"),
+			Wake:                neg.Wake,
+			MaxBackoff:          15 * time.Minute,
+			Logger:              d.Slog(),
+		})
+		if err != nil {
+			return err
+		}
+		go dw.Run(ctx)
+	}
 
 	log.Info(logging.DestinationGeneral, "golang-negotiator starting",
 		"listen", ln.Addr().String(), "collector", collectorHost,
