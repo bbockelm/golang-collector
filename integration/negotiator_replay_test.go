@@ -78,6 +78,14 @@ type replayScenario struct {
 // knows about; static_rrl_batches reproduces it deterministically.
 const strayEndNegotiate = "Go sends END_NEGOTIATE after the schedd ended the session with NO_MORE_JOBS"
 
+// concurrentSessions is the "sessions" check's known divergence. The Go cycle
+// prefetches by opening every listed submitter's NEGOTIATE round before it
+// negotiates any (cycle/spin.go prefetchSpin), so a schedd with several
+// submitters holds several open sessions, each on its own socket; the C++
+// negotiator holds one session per schedd at a time (matchmaker.cpp
+// prefetchResourceRequestLists keys its work by schedd address).
+const concurrentSessions = "Go holds several NEGOTIATE sessions open on one schedd at once; C++ holds one"
+
 func TestNegotiatorReplay(t *testing.T) {
 	requireReplayTools(t)
 	goBin := buildReplayGoNegotiator(t)
@@ -326,6 +334,8 @@ func replaySeeds(t *testing.T, seeds []int64) []int64 {
 //   - protocol: neither negotiator may send the schedd a negotiate opcode
 //     after the schedd ended the session, or deliver more matches for a
 //     request than its idle count.
+//   - sessions: the negotiator holds at most one NEGOTIATE session open on
+//     the schedd at a time, as the C++ negotiator does.
 func runReplayCompare(t *testing.T, goBin string, pool *negtest.ReplayPool, knobs string, known map[string]string) {
 	t.Helper()
 	var wg sync.WaitGroup
@@ -379,6 +389,16 @@ func runReplayCompare(t *testing.T, goBin string, pool *negtest.ReplayPool, knob
 		}
 		if stray > 0 && !t.Failed() {
 			t.Skipf("known divergence: %s (%d times)", strayEndNegotiate, stray)
+		}
+	})
+	t.Run("sessions", func(t *testing.T) {
+		if cpp.MaxOpenSessions != 1 || cpp.OwnerWaits != 0 {
+			t.Errorf("C++ negotiator held %d sessions open at once (%d same-owner waits); the harness assumes 1",
+				cpp.MaxOpenSessions, cpp.OwnerWaits)
+		}
+		if gon.MaxOpenSessions > 1 && !t.Failed() {
+			t.Skipf("known divergence: %s (%d at once; %d NEGOTIATEs read before the owner's previous session ended)",
+				concurrentSessions, gon.MaxOpenSessions, gon.OwnerWaits)
 		}
 	})
 }
