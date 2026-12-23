@@ -1,0 +1,50 @@
+name: negotiator-upstream
+
+# Fails when the C++ negotiator on htcondor main has moved past the commit the
+# Go negotiator was last reviewed against (the "# htcondor <sha>" line of
+# negotiator/testdata/cpp_negotiator_knobs.txt): new negotiator commits, or a
+# changed knob list. To clear it, review the commits, record any the Go
+# negotiator lacks in docs/NEGOTIATOR_ROADMAP.md, and regenerate the list with
+# hack/cpp_negotiator_knobs.py at the new commit.
+
+on:
+  schedule:
+    - cron: '23 9 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  upstream:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+    - name: Fetch the C++ negotiator sources
+      run: |
+        git clone --quiet --filter=blob:none --no-checkout https://github.com/htcondor/htcondor.git "$RUNNER_TEMP/htcondor"
+        cd "$RUNNER_TEMP/htcondor"
+        git sparse-checkout set --no-cone /src/condor_negotiator.V6/ /src/condor_utils/param_info.in
+        git checkout --quiet main
+
+    - name: Compare with the reviewed commit
+      run: |
+        up="$RUNNER_TEMP/htcondor"
+        list=negotiator/testdata/cpp_negotiator_knobs.txt
+        base=$(sed -n 's/^# htcondor //p' "$list")
+        head=$(git -C "$up" rev-parse HEAD)
+        python3 hack/cpp_negotiator_knobs.py "$up" "$head" > "$RUNNER_TEMP/knobs.txt"
+        git -C "$up" log --no-merges --format='- %h %ad %s' --date=short "$base..HEAD" -- src/condor_negotiator.V6 > "$RUNNER_TEMP/commits.txt"
+        diff <(grep -v '^#' "$list") <(grep -v '^#' "$RUNNER_TEMP/knobs.txt") > "$RUNNER_TEMP/knobs.diff" || true
+        {
+          echo "## C++ negotiator commits after ${base:0:10}"
+          if [ -s "$RUNNER_TEMP/commits.txt" ]; then cat "$RUNNER_TEMP/commits.txt"; else echo "None."; fi
+          echo
+          echo "## Knob list changes (< reviewed, > htcondor main)"
+          if [ -s "$RUNNER_TEMP/knobs.diff" ]; then echo '```'; cat "$RUNNER_TEMP/knobs.diff"; echo '```'; else echo "None."; fi
+        } >> "$GITHUB_STEP_SUMMARY"
+        if [ -s "$RUNNER_TEMP/commits.txt" ] || [ -s "$RUNNER_TEMP/knobs.diff" ]; then
+          echo "::error::The C++ negotiator changed after ${base:0:10}; see the job summary."
+          exit 1
+        fi
