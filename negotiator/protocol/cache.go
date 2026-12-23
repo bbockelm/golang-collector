@@ -16,7 +16,8 @@ import (
 )
 
 // Factory mints ScheddSessions over a cache of warm cedar sockets, one per
-// (schedd address, submitter tag). It is the negotiator.SessionFactory
+// schedd address, as the C++ negotiator's sockCache (matchmaker.cpp
+// startNegotiateProtocol) is keyed. It is the negotiator.SessionFactory
 // implementation: the cycle asks for a Session, drives one NEGOTIATE round, and
 // on End the socket is returned here for the next cycle to reuse without a
 // re-handshake (design doc section 5).
@@ -45,9 +46,11 @@ type Factory struct {
 	warm map[cacheKey]*warmConn
 }
 
+// cacheKey is the schedd address. Every submitter of a schedd shares its
+// socket, so rounds the cycle runs one after another reach the schedd in
+// order.
 type cacheKey struct {
 	addr string
-	tag  string
 }
 
 // warmConn is a live, authenticated, encrypted cedar session held open between
