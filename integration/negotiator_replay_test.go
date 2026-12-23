@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -68,44 +69,264 @@ type replayScenario struct {
 	knobs string
 	gen   negtest.ReplayGenParams
 	seeds []int64
-	// knownDivergence, if set, skips the scenario with this reason.
-	knownDivergence string
+	// known maps a per-seed check ("matches", "rejects") to a known
+	// divergence: that check's subtest is skipped with this reason.
+	known map[string]string
 }
+
+// strayEndNegotiate is the one schedd-protocol divergence the "protocol" check
+// knows about; static_rrl_batches reproduces it deterministically.
+const strayEndNegotiate = "Go sends END_NEGOTIATE after the schedd ended the session with NO_MORE_JOBS"
 
 func TestNegotiatorReplay(t *testing.T) {
 	requireReplayTools(t)
 	goBin := buildReplayGoNegotiator(t)
 
+	// Every scenario pins NEGOTIATOR_CONSIDER_PREEMPTION: its default differs
+	// (C++ true, Go false; NEGOTIATOR_CPP_DIFFERENCES.md §2).
+	const noPreempt = "NEGOTIATOR_CONSIDER_PREEMPTION = FALSE\n"
+	// hgqKnobs: three groups with dynamic quotas plus ungrouped submitters.
+	// GROUP_SORT_EXPR is the default with a quota tie-break appended: at the
+	// start of a cycle every group's usage is 0, so the default ties every
+	// group and the C++ std::sort order is unspecified (differences doc §4).
+	const hgqKnobs = noPreempt + `
+GROUP_NAMES = group_a, group_b, group_c
+GROUP_QUOTA_DYNAMIC_group_a = 0.5
+GROUP_QUOTA_DYNAMIC_group_b = 0.3
+GROUP_QUOTA_DYNAMIC_group_c = 0.1
+GROUP_SORT_EXPR = ifThenElse(AccountingGroup=?="<none>",3.4e+38,ifThenElse(GroupQuota>0,GroupResourcesInUse/GroupQuota,3.3e+38)) - 1.0e-6 * ifThenElse(GroupQuota>0,GroupQuota,0)
+`
+	hgqGen := negtest.ReplayGenParams{Slots: 40, Submitters: 8, RRLDepth: 10, AutoClusters: 4,
+		GroupNames: []string{"group_a", "group_b", "group_c", ""}}
+
 	scenarios := []replayScenario{
 		{
 			name:  "static_nopreempt",
-			knobs: "NEGOTIATOR_CONSIDER_PREEMPTION = FALSE\n",
+			knobs: noPreempt,
 			gen:   negtest.ReplayGenParams{Slots: 40, Submitters: 4, RRLDepth: 8, AutoClusters: 4},
 			seeds: []int64{1, 2, 3, 4, 5, 6},
+		},
+		{
+			// More submitters than the pool can satisfy, so the fair-share
+			// limits and multiple pie spins decide who gets what.
+			name:  "static_nopreempt_contended",
+			knobs: noPreempt,
+			gen:   negtest.ReplayGenParams{Slots: 30, Submitters: 8, RRLDepth: 12, AutoClusters: 5},
+			seeds: []int64{11, 12, 13, 14},
+		},
+		{
+			name:  "hgq_no_surplus",
+			knobs: hgqKnobs + "GROUP_ACCEPT_SURPLUS = FALSE\n",
+			gen:   hgqGen,
+			seeds: []int64{21, 22, 23},
+		},
+		{
+			name:  "hgq_surplus",
+			knobs: hgqKnobs + "GROUP_ACCEPT_SURPLUS = TRUE\n",
+			gen:   hgqGen,
+			seeds: []int64{21, 22, 23},
+		},
+		{
+			// Static quotas (weighted: slot weight is Cpus), surplus off, and
+			// autoregroup: once a group hits its quota its submitters
+			// negotiate again in the root group.
+			name: "hgq_static_autoregroup",
+			knobs: noPreempt + `
+GROUP_NAMES = group_a, group_b, group_c
+GROUP_QUOTA_group_a = 200
+GROUP_QUOTA_group_b = 120
+GROUP_QUOTA_group_c = 40
+GROUP_ACCEPT_SURPLUS = FALSE
+GROUP_AUTOREGROUP = TRUE
+GROUP_SORT_EXPR = ifThenElse(AccountingGroup=?="<none>",3.4e+38,ifThenElse(GroupQuota>0,GroupResourcesInUse/GroupQuota,3.3e+38)) - 1.0e-6 * ifThenElse(GroupQuota>0,GroupQuota,0)
+`,
+			gen:   hgqGen,
+			seeds: []int64{24, 25, 26},
+			// C++ negotiateWithGroup erases a submitter that is done (MM_DONE)
+			// or failed from the group's own submitter list, which it is
+			// passed by reference and which persists across allocation rounds
+			// (matchmaker.cpp:2213-2220 passes *(g->submitterAds)). Go copies
+			// the list per call (cycle/spin.go negotiateWithGroup), so in
+			// allocation rounds 2 and 3 it negotiates again with every
+			// autoregrouped submitter in <none>: same matches here, but each
+			// still-idle request is rejected twice more, and submitters with
+			// nothing left trip the END_NEGOTIATE violation below.
+			known: map[string]string{
+				"rejects": "Go re-negotiates submitters C++ dropped from the group list in later allocation rounds",
+			},
+		},
+		{
+			// Request lists fetched in batches of 4 from lists 8 deep: the
+			// third fetch of a session gets NO_MORE_JOBS before any JOB_INFO,
+			// which ends the session on the schedd side.
+			name:  "static_rrl_batches",
+			knobs: noPreempt + "NEGOTIATOR_RESOURCE_REQUEST_LIST_SIZE = 4\n",
+			gen:   negtest.ReplayGenParams{Slots: 60, Submitters: 3, RRLDepth: 8, AutoClusters: 4},
+			seeds: []int64{71, 72, 73},
+			// Matches and rejections agree; the protocol check skips with
+			// strayEndNegotiate. The schedd ends the session
+			// when it answers SEND_RESOURCE_REQUEST_LIST with NO_MORE_JOBS and
+			// no JOB_INFO (schedd_negotiate.cpp sendResourceRequestList; C++
+			// ResourceRequestList::tryRetrieve sends no END_NEGOTIATE then),
+			// and Go's session.End always sends END_NEGOTIATE. A real schedd
+			// reads that as the next command, fails to read a NEGOTIATE header
+			// and closes the socket; Go's warm-socket re-dial hides it.
+
+		},
+		{
+			// Unweighted slots: every slot costs 1, and a submitter that hits
+			// its limit stops negotiating for the spin.
+			name:  "static_unweighted",
+			knobs: noPreempt + "NEGOTIATOR_USE_SLOT_WEIGHTS = FALSE\n",
+			gen:   negtest.ReplayGenParams{Slots: 30, Submitters: 6, RRLDepth: 10, AutoClusters: 4},
+			seeds: []int64{61, 62, 63},
+		},
+		{
+			name: "concurrency_limits",
+			knobs: noPreempt + `
+LIC_A_LIMIT = 3
+LIC_B_LIMIT = 2
+CONCURRENCY_LIMIT_DEFAULT = 4
+`,
+			gen: negtest.ReplayGenParams{Slots: 40, Submitters: 4, RRLDepth: 8, AutoClusters: 4,
+				ConcurrencyLimits: []string{"lic_a", "", "lic_b", "lic_a:2,other"}},
+			seeds: []int64{31, 32, 33},
+		},
+		{
+			name: "concurrency_limits_stale_reject",
+			knobs: noPreempt + `
+LIC_A_LIMIT = 3
+LIC_B_LIMIT = 2
+CONCURRENCY_LIMIT_DEFAULT = 4
+`,
+			gen: negtest.ReplayGenParams{Slots: 40, Submitters: 4, RRLDepth: 8, AutoClusters: 4,
+				ConcurrencyLimits: []string{"lic_a", "", "lic_b", "lic_a:2,other"}},
+			seeds: []int64{44},
+			// Matches agree; C++ rejects some requests in one more pie spin.
+			// matchmakingAlgorithm returns early when a request's literal
+			// ConcurrencyLimits are exhausted (matchmaker.cpp:4865-4869),
+			// before it resets the member rejForSubmitterLimit (:4969). The
+			// stale count from the previous request's scan then sets
+			// limited_by_submitterLimit in negotiate() (:4459-4461), so the
+			// submitter returns MM_RESUME instead of MM_DONE and is
+			// negotiated with again. Go's per-call reject diagnostics start
+			// at zero.
+			known: map[string]string{
+				"rejects": "C++ reuses a stale rejForSubmitterLimit after a concurrency-limit early return",
+			},
+		},
+		{
+			// Rank preemption only: PREEMPTION_REQUIREMENTS keeps its default
+			// (False), but slot Rank = TARGET.RequestMemory beats the running
+			// job's CurrentRank = 0.
+			name:  "preempt_rank",
+			knobs: "NEGOTIATOR_CONSIDER_PREEMPTION = TRUE\n",
+			gen:   negtest.ReplayGenParams{Slots: 40, Submitters: 4, RRLDepth: 8, AutoClusters: 4, ClaimedFrac: 0.5},
+			seeds: []int64{41, 42, 43},
+			// C++ serves the second and later requests of an autocluster from
+			// its cached MatchList (NEGOTIATOR_MATCHLIST_CACHING, default
+			// TRUE), and that path checks the submitter limit for every
+			// preempting candidate and drops the ones that fail
+			// (matchmaker.cpp:4907-4912), while its full scan lets
+			// RANK_PREEMPTION through regardless of the limit (:5200). Go always
+			// applies the full-scan rule. The _nocache variants below agree.
+			known: map[string]string{
+				"matches": "C++ cached MatchList applies the submitter limit to preempting candidates; Go does not cache",
+				"rejects": "C++ cached MatchList applies the submitter limit to preempting candidates; Go does not cache",
+			},
+		},
+		{
+			name:  "preempt_rank_nocache",
+			knobs: "NEGOTIATOR_CONSIDER_PREEMPTION = TRUE\nNEGOTIATOR_MATCHLIST_CACHING = FALSE\n",
+			gen:   negtest.ReplayGenParams{Slots: 40, Submitters: 4, RRLDepth: 8, AutoClusters: 4, ClaimedFrac: 0.5},
+			seeds: []int64{41, 42, 43},
+		},
+		{
+			name: "preempt_prio_nocache",
+			knobs: `NEGOTIATOR_CONSIDER_PREEMPTION = TRUE
+NEGOTIATOR_MATCHLIST_CACHING = FALSE
+PREEMPTION_REQUIREMENTS = RemoteUserPrio > SubmitterUserPrio * 1.2
+`,
+			gen:   negtest.ReplayGenParams{Slots: 40, Submitters: 4, RRLDepth: 8, AutoClusters: 4, ClaimedFrac: 0.5},
+			seeds: []int64{41, 42, 43},
+		},
+		{
+			name: "preempt_prio",
+			knobs: `NEGOTIATOR_CONSIDER_PREEMPTION = TRUE
+PREEMPTION_REQUIREMENTS = RemoteUserPrio > SubmitterUserPrio * 1.2
+`,
+			gen:   negtest.ReplayGenParams{Slots: 40, Submitters: 4, RRLDepth: 8, AutoClusters: 4, ClaimedFrac: 0.5},
+			seeds: []int64{41, 42, 43},
+			known: map[string]string{
+				"matches": "C++ cached MatchList applies the submitter limit to preempting candidates; Go does not cache",
+				"rejects": "C++ cached MatchList applies the submitter limit to preempting candidates; Go does not cache",
+			},
+		},
+		{
+			// Partitionable slots, no consumption policies: each p-slot is
+			// matched whole (NEGOTIATOR_CPP_DIFFERENCES.md §2).
+			name:  "pslot_nopreempt",
+			knobs: noPreempt,
+			gen:   negtest.ReplayGenParams{Slots: 30, Submitters: 4, RRLDepth: 8, AutoClusters: 4, Partitionable: true},
+			seeds: []int64{51, 52, 53},
+			// C++ erases a matched offer from startdAds unless the match went
+			// through a consumption policy (matchmaker.cpp:4597-4616), so each
+			// p-slot is matched once per cycle. Go's SlotView.Consume keeps a
+			// p-slot live, so it hands the same p-slot (and claim id) to many
+			// requests, across submitters, in one cycle.
+			known: map[string]string{
+				"matches": "Go re-matches a partitionable slot within a cycle; C++ matches each p-slot once",
+				"rejects": "Go re-matches a partitionable slot within a cycle; C++ matches each p-slot once",
+			},
 		},
 	}
 
 	for _, sc := range scenarios {
 		t.Run(sc.name, func(t *testing.T) {
-			if sc.knownDivergence != "" {
-				t.Skip("known divergence: " + sc.knownDivergence)
-			}
-			for _, seed := range sc.seeds {
+			for _, seed := range replaySeeds(t, sc.seeds) {
 				t.Run(fmt.Sprintf("seed%d", seed), func(t *testing.T) {
 					t.Parallel()
 					gen := sc.gen
 					gen.Seed = seed
 					pool := negtest.GenerateReplayPool(gen)
-					runReplayCompare(t, goBin, pool, sc.knobs)
+					runReplayCompare(t, goBin, pool, sc.knobs, sc.known)
 				})
 			}
 		})
 	}
 }
 
+// replaySeeds returns the scenario's seeds, or, when NEGOTIATOR_REPLAY_SEEDS=N
+// is set, N consecutive seeds starting at the scenario's first (a longer sweep
+// than the default run).
+func replaySeeds(t *testing.T, seeds []int64) []int64 {
+	v := os.Getenv("NEGOTIATOR_REPLAY_SEEDS")
+	if v == "" {
+		return seeds
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil || n <= 0 {
+		t.Fatalf("NEGOTIATOR_REPLAY_SEEDS=%q: want a positive integer", v)
+	}
+	out := make([]int64, n)
+	for i := range out {
+		out[i] = seeds[0] + int64(i)
+	}
+	return out
+}
+
 // runReplayCompare runs one cycle of each negotiator over pool (in parallel,
-// each with its own collector and schedd) and fails on any decision difference.
-func runReplayCompare(t *testing.T, goBin string, pool *negtest.ReplayPool, knobs string) {
+// each with its own collector and schedd), then checks, each in its own
+// subtest so a known divergence can be skipped without hiding the others:
+//
+//   - matches: per submitter, the multiset of "request -> slot" must be equal.
+//   - rejects: per submitter, the multiset of rejected request ids (one per
+//     REJECTED_WITH_REASON, so it also counts NEGOTIATE rounds) must be equal;
+//     the reason text is not compared.
+//   - protocol: neither negotiator may send the schedd a negotiate opcode
+//     after the schedd ended the session, or deliver more matches for a
+//     request than its idle count.
+func runReplayCompare(t *testing.T, goBin string, pool *negtest.ReplayPool, knobs string, known map[string]string) {
 	t.Helper()
 	var wg sync.WaitGroup
 	var cpp, gon *negtest.ReplayOutcome
@@ -123,17 +344,43 @@ func runReplayCompare(t *testing.T, goBin string, pool *negtest.ReplayPool, knob
 	if cpp.TotalMatches() == 0 {
 		t.Fatalf("C++ negotiator made no matches; the fixture or harness is broken")
 	}
-	if len(cpp.Surplus) > 0 || len(gon.Surplus) > 0 {
-		t.Errorf("surplus matches (more than a request's idle count): cpp=%v go=%v", cpp.Surplus, gon.Surplus)
+	skipKnown := func(t *testing.T, check string) {
+		if reason := known[check]; reason != "" {
+			t.Skip("known divergence: " + reason)
+		}
 	}
-	if d := negtest.DiffMatches(cpp, gon); len(d) > 0 {
-		t.Errorf("match decisions differ:\n  %s", strings.Join(d, "\n  "))
-	}
-	// Rejections are decisions too (which requests got REJECTED_WITH_REASON,
-	// counted per NEGOTIATE round); the reason text is not compared.
-	if d := negtest.DiffRejects(cpp, gon); len(d) > 0 {
-		t.Errorf("rejections differ:\n  %s", strings.Join(d, "\n  "))
-	}
+
+	t.Run("matches", func(t *testing.T) {
+		skipKnown(t, "matches")
+		if d := negtest.DiffMatches(cpp, gon); len(d) > 0 {
+			t.Errorf("match decisions differ:\n  %s", strings.Join(d, "\n  "))
+		}
+	})
+	t.Run("rejects", func(t *testing.T) {
+		skipKnown(t, "rejects")
+		if d := negtest.DiffRejects(cpp, gon); len(d) > 0 {
+			t.Errorf("rejections differ:\n  %s", strings.Join(d, "\n  "))
+		}
+	})
+	t.Run("protocol", func(t *testing.T) {
+		if len(cpp.Surplus) > 0 || len(gon.Surplus) > 0 {
+			t.Errorf("surplus matches (more than a request's idle count): cpp=%v go=%v", cpp.Surplus, gon.Surplus)
+		}
+		if len(cpp.Violations) > 0 {
+			t.Errorf("C++ negotiator schedd protocol violations (harness bug?): %v", cpp.Violations)
+		}
+		stray := 0
+		for _, v := range gon.Violations {
+			if v.StrayEndNegotiate() {
+				stray++
+				continue
+			}
+			t.Errorf("Go negotiator schedd protocol violation: %v", v)
+		}
+		if stray > 0 && !t.Failed() {
+			t.Skipf("known divergence: %s (%d times)", strayEndNegotiate, stray)
+		}
+	})
 }
 
 // replaySide is one negotiator's isolated environment.
@@ -172,12 +419,6 @@ func runReplaySide(t *testing.T, kind, goBin string, pool *negtest.ReplayPool, k
 		return nil, fmt.Errorf("[%s] start replay schedd: %w", kind, err)
 	}
 
-	port, err := freeTCPPort()
-	if err != nil {
-		return nil, err
-	}
-	collectorAddr := fmt.Sprintf("127.0.0.1:%d", port)
-
 	seed := filepath.Join(dir, "seed-Accountantnew.log")
 	if err := os.WriteFile(seed, []byte(pool.AccountantSeedLog(time.Now().Unix())), 0o644); err != nil {
 		return nil, err
@@ -187,8 +428,104 @@ func runReplaySide(t *testing.T, kind, goBin string, pool *negtest.ReplayPool, k
 		acctKnobs = "ACCOUNTANT_DATABASE_FILE = " + filepath.Join(dir, "GoAccountant.log") + "\nACCOUNTANT_IMPORT_LOG = " + seed + "\n"
 	}
 
+	// 1. The collector, on a port free for both TCP and UDP (DaemonCore binds
+	// both). The probe can race another process, so retry on a failed start.
+	collector, err := exec.LookPath("condor_collector")
+	if err != nil {
+		return nil, err
+	}
 	s.cfg = filepath.Join(dir, "condor_config")
-	cfg := fmt.Sprintf(`
+	var collectorAddr string
+	var stopCollector func()
+	for attempt := 1; ; attempt++ {
+		port, err := freeTCPUDPPort()
+		if err != nil {
+			return nil, err
+		}
+		collectorAddr = fmt.Sprintf("127.0.0.1:%d", port)
+		if err := os.WriteFile(s.cfg, []byte(replayConfig(collectorAddr, releaseDir(t), dir, knobs, acctKnobs)), 0o644); err != nil {
+			return nil, err
+		}
+		stop, exited, err := s.startDaemon(collector, "collector", "-f", "-p", fmt.Sprintf("%d", port))
+		if err != nil {
+			return nil, err
+		}
+		lctx, lcancel := context.WithTimeout(ctx, 30*time.Second)
+		err = waitListening(lctx, collectorAddr, exited)
+		lcancel()
+		if err == nil {
+			stopCollector = stop
+			break
+		}
+		stop()
+		if attempt == 3 {
+			return nil, fmt.Errorf("[%s] collector never listened: %w (logs in %s)", kind, err, dir)
+		}
+	}
+	defer stopCollector()
+
+	// 2. The ads.
+	slotsFile := filepath.Join(dir, "slots.ads")
+	subsFile := filepath.Join(dir, "submitters.ads")
+	if err := os.WriteFile(slotsFile, []byte(pool.SlotAdsText()), 0o644); err != nil {
+		return nil, err
+	}
+	if err := os.WriteFile(subsFile, []byte(pool.SubmitterAdsText("replay-schedd@localhost", schedd.Addr())), 0o644); err != nil {
+		return nil, err
+	}
+	if out, err := s.tool(ctx, "condor_advertise", "-multiple", "-fake-private-ad", "UPDATE_STARTD_AD", slotsFile); err != nil {
+		return nil, fmt.Errorf("[%s] advertise slots: %v\n%s", kind, err, out)
+	}
+	if out, err := s.tool(ctx, "condor_advertise", "-multiple", "UPDATE_SUBMITTOR_AD", subsFile); err != nil {
+		return nil, fmt.Errorf("[%s] advertise submitters: %v\n%s", kind, err, out)
+	}
+	if err := s.waitAdCount(ctx, "-slots", len(pool.Slots)); err != nil {
+		return nil, fmt.Errorf("[%s] %w", kind, err)
+	}
+	if err := s.waitAdCount(ctx, "-submitters", len(pool.Submitters)); err != nil {
+		return nil, fmt.Errorf("[%s] %w", kind, err)
+	}
+
+	// 3. The negotiator: its first cycle starts as soon as it is up.
+	var stopNeg func()
+	if kind == "go" {
+		stopNeg, _, err = s.startDaemon(goBin, "negotiator", "-listen", "127.0.0.1:0")
+	} else {
+		neg, lerr := exec.LookPath("condor_negotiator")
+		if lerr != nil {
+			return nil, lerr
+		}
+		stopNeg, _, err = s.startDaemon(neg, "negotiator", "-f")
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer stopNeg()
+
+	done := "Finished Negotiation Cycle"
+	failed := "Aborting negotiation cycle"
+	if kind == "go" {
+		done = "negotiation cycle complete"
+		failed = "negotiation cycle failed"
+	}
+	if err := waitLogLine(ctx, s.negLog, done, failed); err != nil {
+		return nil, fmt.Errorf("[%s] negotiation cycle: %w (logs in %s)", kind, err, dir)
+	}
+	if err := schedd.WaitQuiet(ctx, 300*time.Millisecond); err != nil {
+		return nil, fmt.Errorf("[%s] schedd never quiesced (%d sessions): %w (logs in %s)", kind, schedd.Sessions(), err, dir)
+	}
+	if errs := schedd.Errors(); len(errs) > 0 {
+		return nil, fmt.Errorf("[%s] replay schedd protocol errors (logs in %s):\n  %s", kind, dir, strings.Join(errs, "\n  "))
+	}
+	return schedd.Outcome(), nil
+}
+
+// replayConfig is one side's condor_config: everything local to dir, the
+// collector at collectorAddr, the security policy described at the top of
+// this file, then replayBaseKnobs, the scenario's knobs and the side's
+// accountant knobs (later definitions win).
+func replayConfig(collectorAddr, releaseDir, dir, knobs, acctKnobs string) string {
+	return fmt.Sprintf(`
 CONDOR_HOST = 127.0.0.1
 COLLECTOR_HOST = %[1]s
 RELEASE_DIR = %[2]s
@@ -228,99 +565,28 @@ COLLECTOR_DEBUG = D_FULLDEBUG
 %[4]s
 %[5]s
 %[6]s
-`, collectorAddr, releaseDir(t), dir, replayBaseKnobs, knobs, acctKnobs)
-	if err := os.WriteFile(s.cfg, []byte(cfg), 0o644); err != nil {
-		return nil, err
-	}
-
-	// 1. The collector.
-	collector, err := exec.LookPath("condor_collector")
-	if err != nil {
-		return nil, err
-	}
-	stopCollector, err := s.startDaemon(collector, "collector", "-f", "-p", fmt.Sprintf("%d", port))
-	if err != nil {
-		return nil, err
-	}
-	defer stopCollector()
-	if err := waitListening(ctx, collectorAddr); err != nil {
-		return nil, fmt.Errorf("[%s] collector never listened: %w (logs in %s)", kind, err, dir)
-	}
-
-	// 2. The ads.
-	slotsFile := filepath.Join(dir, "slots.ads")
-	subsFile := filepath.Join(dir, "submitters.ads")
-	if err := os.WriteFile(slotsFile, []byte(pool.SlotAdsText()), 0o644); err != nil {
-		return nil, err
-	}
-	if err := os.WriteFile(subsFile, []byte(pool.SubmitterAdsText("replay-schedd@localhost", schedd.Addr())), 0o644); err != nil {
-		return nil, err
-	}
-	if out, err := s.tool(ctx, "condor_advertise", "-multiple", "-fake-private-ad", "UPDATE_STARTD_AD", slotsFile); err != nil {
-		return nil, fmt.Errorf("[%s] advertise slots: %v\n%s", kind, err, out)
-	}
-	if out, err := s.tool(ctx, "condor_advertise", "-multiple", "UPDATE_SUBMITTOR_AD", subsFile); err != nil {
-		return nil, fmt.Errorf("[%s] advertise submitters: %v\n%s", kind, err, out)
-	}
-	if err := s.waitAdCount(ctx, "-slots", len(pool.Slots)); err != nil {
-		return nil, fmt.Errorf("[%s] %w", kind, err)
-	}
-	if err := s.waitAdCount(ctx, "-submitters", len(pool.Submitters)); err != nil {
-		return nil, fmt.Errorf("[%s] %w", kind, err)
-	}
-
-	// 3. The negotiator: its first cycle starts as soon as it is up.
-	var stopNeg func()
-	if kind == "go" {
-		stopNeg, err = s.startDaemon(goBin, "negotiator", "-listen", "127.0.0.1:0")
-	} else {
-		neg, lerr := exec.LookPath("condor_negotiator")
-		if lerr != nil {
-			return nil, lerr
-		}
-		stopNeg, err = s.startDaemon(neg, "negotiator", "-f")
-	}
-	if err != nil {
-		return nil, err
-	}
-	defer stopNeg()
-
-	done := "Finished Negotiation Cycle"
-	failed := "Aborting negotiation cycle"
-	if kind == "go" {
-		done = "negotiation cycle complete"
-		failed = "negotiation cycle failed"
-	}
-	if err := waitLogLine(ctx, s.negLog, done, failed); err != nil {
-		return nil, fmt.Errorf("[%s] negotiation cycle: %w (logs in %s)", kind, err, dir)
-	}
-	if err := schedd.WaitQuiet(ctx, 300*time.Millisecond); err != nil {
-		return nil, fmt.Errorf("[%s] schedd never quiesced (%d sessions): %w (logs in %s)", kind, schedd.Sessions(), err, dir)
-	}
-	if errs := schedd.Errors(); len(errs) > 0 {
-		return nil, fmt.Errorf("[%s] replay schedd protocol errors (logs in %s):\n  %s", kind, dir, strings.Join(errs, "\n  "))
-	}
-	return schedd.Outcome(), nil
+`, collectorAddr, releaseDir, dir, replayBaseKnobs, knobs, acctKnobs)
 }
 
 // startDaemon runs bin with args under this side's config, stdio to a file.
-// The returned stop function interrupts it and waits (killing after 5s).
-func (s *replaySide) startDaemon(bin, name string, args ...string) (func(), error) {
+// exited is closed when the process exits. The returned stop function
+// interrupts it and waits (killing after 5s).
+func (s *replaySide) startDaemon(bin, name string, args ...string) (stop func(), exited <-chan struct{}, err error) {
 	cmd := exec.Command(bin, args...)
 	cmd.Env = append(os.Environ(), "CONDOR_CONFIG="+s.cfg)
 	logf, err := os.Create(filepath.Join(s.dir, name+"-stdio.log"))
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	cmd.Stdout, cmd.Stderr = logf, logf
 	if err := cmd.Start(); err != nil {
 		_ = logf.Close()
-		return nil, fmt.Errorf("[%s] starting %s: %w", s.kind, name, err)
+		return nil, nil, fmt.Errorf("[%s] starting %s: %w", s.kind, name, err)
 	}
+	done := make(chan struct{})
+	go func() { _ = cmd.Wait(); close(done) }()
 	return func() {
 		_ = cmd.Process.Signal(os.Interrupt)
-		done := make(chan struct{})
-		go func() { _, _ = cmd.Process.Wait(); close(done) }()
 		select {
 		case <-done:
 		case <-time.After(5 * time.Second):
@@ -328,7 +594,7 @@ func (s *replaySide) startDaemon(bin, name string, args ...string) (func(), erro
 			<-done
 		}
 		_ = logf.Close()
-	}, nil
+	}, done, nil
 }
 
 // tool runs an HTCondor command-line tool under this side's config.
@@ -392,7 +658,9 @@ func waitLogLine(ctx context.Context, path, want, failNeedle string) error {
 	}
 }
 
-func waitListening(ctx context.Context, addr string) error {
+// waitListening waits until addr accepts TCP connections, failing early if
+// the daemon exits first.
+func waitListening(ctx context.Context, addr string, exited <-chan struct{}) error {
 	for {
 		c, err := net.DialTimeout("tcp", addr, time.Second)
 		if err == nil {
@@ -402,18 +670,30 @@ func waitListening(ctx context.Context, addr string) error {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
+		case <-exited:
+			return fmt.Errorf("daemon exited before listening on %s", addr)
 		case <-time.After(100 * time.Millisecond):
 		}
 	}
 }
 
-func freeTCPPort() (int, error) {
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		return 0, err
+// freeTCPUDPPort returns a loopback port that is currently free for both TCP
+// and UDP.
+func freeTCPUDPPort() (int, error) {
+	for i := 0; i < 20; i++ {
+		l, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			return 0, err
+		}
+		port := l.Addr().(*net.TCPAddr).Port
+		u, uerr := net.ListenPacket("udp", fmt.Sprintf("127.0.0.1:%d", port))
+		_ = l.Close()
+		if uerr == nil {
+			_ = u.Close()
+			return port, nil
+		}
 	}
-	defer func() { _ = l.Close() }()
-	return l.Addr().(*net.TCPAddr).Port, nil
+	return 0, fmt.Errorf("no port free for both TCP and UDP")
 }
 
 // requireReplayTools skips unless the C++ daemons and tools the replay needs
