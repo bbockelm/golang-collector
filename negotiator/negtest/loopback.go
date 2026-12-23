@@ -10,8 +10,17 @@
 // REJECTED_WITH_REASON suffixes, and keeps the socket alive after END_NEGOTIATE
 // for warm reuse -- so the next NEGOTIATE arrives as a bare command int on the
 // still-encrypted session. Like the C++ schedd (schedd_negotiate.cpp), it also
-// ends the round, keeping the socket, when it answers a request batch with
+// ends the session, keeping the socket, when it answers a request batch with
 // NO_MORE_JOBS and no JOB_INFO; the negotiator then sends no END_NEGOTIATE.
+//
+// A scripted round is one request list and the decisions about it, which the
+// negotiator may spread over two NEGOTIATE sessions: a prefetch session that
+// fetches the list and ends, and a delivery session that sends the matches and
+// rejections (Matchmaker::prefetchResourceRequestLists, then
+// Matchmaker::negotiate). A session whose first message is a fetch starts the
+// next scripted round; one that starts with a decision or END_NEGOTIATE
+// continues its owner's latest round, as the real schedd resolves a match by
+// the request id it carries rather than by session.
 //
 // It is deliberately not a _test.go file so Phase 5/6 cycle and daemon tests in
 // other packages can import and drive it.
@@ -84,7 +93,8 @@ type RejectRecord struct {
 	HasRep              bool
 }
 
-// RoundLog is the record of one NEGOTIATE round (header + outcomes).
+// RoundLog is the record of one scripted round (header + outcomes), which may
+// span a prefetch session and a delivery session.
 type RoundLog struct {
 	Owner string
 	// User is the identity the connection serving the round authenticated as
@@ -123,9 +133,23 @@ type LoopbackSchedd struct {
 	rounds         [][]Group
 	roundIdx       int
 	logs           []*RoundLog
-	dropAfterRound int   // if >0, close the socket (no keepalive) once this many rounds have completed
-	completed      int64 // atomic: rounds whose END_NEGOTIATE has been processed
+	latest         map[string]*loopRound // each owner's latest round
+	open           int                   // sessions between NEGOTIATE and their end
+	maxOpen        int                   // most sessions open at once
+	dropAfterRound int                   // if >0, close the socket (no keepalive) once this many rounds have completed
+	completed      int64                 // atomic: sessions that ended (END_NEGOTIATE or bare NO_MORE_JOBS)
 	traces         []rpctrace.TraceContext
+}
+
+// loopRound is one scripted round's state, shared by the sessions that serve
+// it (one at a time).
+type loopRound struct {
+	idx    int
+	groups []Group
+	cursor int
+	byRep  map[[2]int]*gstate
+	last   *gstate
+	rlog   *RoundLog
 }
 
 // Option configures a LoopbackSchedd at Start.
@@ -230,6 +254,7 @@ func Start(ctx context.Context, rounds [][]Group, opts ...Option) (*LoopbackSche
 		sec:    cfg.sec,
 		start:  time.Now(),
 		rounds: rounds,
+		latest: map[string]*loopRound{},
 	}
 	l.srv.Handle(commands.NEGOTIATE, l.handle)
 	l.srv.TraceCommand = l.observeTrace
@@ -321,10 +346,11 @@ func (l *LoopbackSchedd) DropWarmAfter(n int) {
 	l.mu.Unlock()
 }
 
-// WaitRounds blocks until at least n rounds have fully completed (END_NEGOTIATE
-// processed, or the round ended on a bare NO_MORE_JOBS) or ctx is done. Because
-// matches and rejects are recorded before the round ends on the same handler
-// goroutine, once this returns the first n RoundLogs are stable and safe to read.
+// WaitRounds blocks until at least n NEGOTIATE sessions have ended
+// (END_NEGOTIATE processed, or the session ended on a bare NO_MORE_JOBS) or ctx
+// is done. Because matches and rejects are recorded before the session ends on
+// the same handler goroutine, once n equals the sessions the negotiator began,
+// every RoundLog is stable and safe to read.
 func (l *LoopbackSchedd) WaitRounds(ctx context.Context, n int) error {
 	for atomic.LoadInt64(&l.completed) < int64(n) {
 		select {
@@ -334,6 +360,13 @@ func (l *LoopbackSchedd) WaitRounds(ctx context.Context, n int) error {
 		}
 	}
 	return nil
+}
+
+// MaxOpenSessions is the most NEGOTIATE sessions that were open at once.
+func (l *LoopbackSchedd) MaxOpenSessions() int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.maxOpen
 }
 
 // Logs returns the per-round logs in the order rounds were served.
@@ -366,24 +399,50 @@ func (l *LoopbackSchedd) handle(ctx context.Context, c *cedarserver.Conn) error 
 		return errors.New("loopback: header missing Owner")
 	}
 
-	l.mu.Lock()
-	idx := l.roundIdx
-	l.roundIdx++
-	var groups []Group
-	if idx < len(l.rounds) {
-		groups = l.rounds[idx]
-	}
-	rlog := &RoundLog{Owner: owner, Header: header}
+	user := ""
 	if c.Negotiation != nil {
-		rlog.User = c.Negotiation.User
+		user = c.Negotiation.User
 	}
-	l.logs = append(l.logs, rlog)
+	l.mu.Lock()
+	l.open++
+	l.maxOpen = max(l.maxOpen, l.open)
 	dropAfter := l.dropAfterRound
 	l.mu.Unlock()
+	sessionOpen := true
+	closeSession := func() {
+		l.mu.Lock()
+		if sessionOpen {
+			sessionOpen = false
+			l.open--
+		}
+		l.mu.Unlock()
+	}
+	defer closeSession()
 
-	cursor := 0
-	byRep := map[[2]int]*gstate{}
-	var last *gstate
+	// r is the round this session serves, chosen by its first message.
+	var r *loopRound
+	newRound := func() {
+		l.mu.Lock()
+		defer l.mu.Unlock()
+		idx := l.roundIdx
+		l.roundIdx++
+		var groups []Group
+		if idx < len(l.rounds) {
+			groups = l.rounds[idx]
+		}
+		rlog := &RoundLog{Owner: owner, Header: header, User: user}
+		l.logs = append(l.logs, rlog)
+		r = &loopRound{idx: idx, groups: groups, byRep: map[[2]int]*gstate{}, rlog: rlog}
+		l.latest[owner] = r
+	}
+	continueRound := func() {
+		l.mu.Lock()
+		r = l.latest[owner]
+		l.mu.Unlock()
+		if r == nil {
+			newRound()
+		}
+	}
 
 	sendGroup := func(g Group) error {
 		ad := classad.New()
@@ -401,8 +460,8 @@ func (l *LoopbackSchedd) handle(ctx context.Context, c *cedarserver.Conn) error 
 		_ = ad.Set(attrWantMatchDiagnostics, int64(2))
 		_ = ad.Set(attrWantPslotPreemption, true)
 		gs := &gstate{g: g}
-		byRep[[2]int{g.RepCluster, g.RepProc}] = gs
-		last = gs
+		r.byRep[[2]int{g.RepCluster, g.RepProc}] = gs
+		r.last = gs
 		out := message.NewMessageForStream(c.Stream)
 		if err := out.PutInt(ctx, commands.JOB_INFO); err != nil {
 			return err
@@ -423,22 +482,23 @@ func (l *LoopbackSchedd) handle(ctx context.Context, c *cedarserver.Conn) error 
 	// a bare NO_MORE_JOBS, which ends the round on the schedd side.
 	sendRequests := func(n int) (ended bool, err error) {
 		for i := 0; i < n; i++ {
-			if cursor >= len(groups) {
+			if r.cursor >= len(r.groups) {
 				return i == 0, sendNoMoreJobs()
 			}
-			if err := sendGroup(groups[cursor]); err != nil {
+			if err := sendGroup(r.groups[r.cursor]); err != nil {
 				return false, err
 			}
-			cursor++
+			r.cursor++
 		}
 		return false, nil
 	}
-	// finishRound publishes the round's completion so WaitRounds callers can
+	// finishRound publishes the session's end so WaitRounds callers can
 	// safely read the log, then keeps the socket for the negotiator's next
-	// cycle unless asked to drop it after this many rounds (re-dial test).
+	// session unless asked to drop it after this many rounds (re-dial test).
 	finishRound := func() error {
+		closeSession()
 		atomic.AddInt64(&l.completed, 1)
-		if dropAfter > 0 && idx+1 >= dropAfter {
+		if dropAfter > 0 && r.idx+1 >= dropAfter {
 			return nil
 		}
 		c.KeepAlive()
@@ -453,6 +513,14 @@ func (l *LoopbackSchedd) handle(ctx context.Context, c *cedarserver.Conn) error 
 				return nil
 			}
 			return fmt.Errorf("loopback: reading opcode: %w", err)
+		}
+		if r == nil {
+			switch op {
+			case commands.SEND_JOB_INFO, commands.SEND_RESOURCE_REQUEST_LIST:
+				newRound()
+			default:
+				continueRound()
+			}
 		}
 
 		switch op {
@@ -481,19 +549,19 @@ func (l *LoopbackSchedd) handle(ctx context.Context, c *cedarserver.Conn) error 
 			if err != nil {
 				return err
 			}
-			assignMatch(byRep, &rec)
+			assignMatch(r.byRep, &rec)
 			l.mu.Lock()
-			rlog.Matches = append(rlog.Matches, rec)
+			r.rlog.Matches = append(r.rlog.Matches, rec)
 			l.mu.Unlock()
 		case commands.REJECTED:
 			rec := RejectRecord{}
-			if last != nil {
-				last.rejected = true
-				rec.RepCluster, rec.RepProc = last.g.RepCluster, last.g.RepProc
+			if r.last != nil {
+				r.last.rejected = true
+				rec.RepCluster, rec.RepProc = r.last.g.RepCluster, r.last.g.RepProc
 				rec.HasRep = true
 			}
 			l.mu.Lock()
-			rlog.Rejects = append(rlog.Rejects, rec)
+			r.rlog.Rejects = append(r.rlog.Rejects, rec)
 			l.mu.Unlock()
 		case commands.REJECTED_WITH_REASON:
 			reason, err := msg.GetString(ctx)
@@ -503,14 +571,14 @@ func (l *LoopbackSchedd) handle(ctx context.Context, c *cedarserver.Conn) error 
 			rec := RejectRecord{RawReason: reason, Reason: trimReason(reason)}
 			if rep, ok := parseRejectRep(reason); ok {
 				rec.RepCluster, rec.RepProc, rec.HasRep = rep[0], rep[1], true
-				if gs := byRep[rep]; gs != nil {
+				if gs := r.byRep[rep]; gs != nil {
 					gs.rejected = true
 				}
-			} else if last != nil {
-				last.rejected = true
+			} else if r.last != nil {
+				r.last.rejected = true
 			}
 			l.mu.Lock()
-			rlog.Rejects = append(rlog.Rejects, rec)
+			r.rlog.Rejects = append(r.rlog.Rejects, rec)
 			l.mu.Unlock()
 		case commands.END_NEGOTIATE:
 			return finishRound()
