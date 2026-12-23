@@ -282,9 +282,12 @@ func writeAddressFile(d *daemon.Daemon, cfg *config.Config, ln net.Listener) str
 }
 
 // accountantLogFile resolves the accountant state file: ACCOUNTANT_DATABASE_FILE
-// if set, else $(SPOOL)/GoAccountant.log, else "" (memory-only, with a warning).
+// if the configuration sets it, else $(SPOOL)/GoAccountant.log, else "" (memory-only, with a warning).
 func accountantLogFile(cfg *config.Config) string {
-	if v, ok := cfg.Get("ACCOUNTANT_DATABASE_FILE"); ok && strings.TrimSpace(v) != "" {
+	// HTCondor's param table defaults ACCOUNTANT_DATABASE_FILE to
+	// $(SPOOL)/Accountantnew.log, the C++ negotiator's file, so only a value the
+	// configuration sets counts.
+	if v, ok := cfg.Get("ACCOUNTANT_DATABASE_FILE"); ok && strings.TrimSpace(v) != "" && !cfg.IsDefault("ACCOUNTANT_DATABASE_FILE") {
 		return strings.TrimSpace(v)
 	}
 	if spool, ok := cfg.Get("SPOOL"); ok && strings.TrimSpace(spool) != "" {
