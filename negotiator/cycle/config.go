@@ -70,6 +70,11 @@ type Config struct {
 	// matchmaker classifies candidates into RANK/PRIO preemption tiers.
 	ConsiderPreemption bool
 
+	// MatchWorkingCMSlots is MATCH_WORKING_CM_SLOTS (default false): when
+	// false, Claimed partitionable slots with WorkingCM set are trimmed before
+	// matching.
+	MatchWorkingCMSlots bool
+
 	// PreemptionRequirements / PreemptionRank are the PREEMPTION_REQUIREMENTS /
 	// PREEMPTION_RANK expressions, passed through to the matchmaker. Empty means
 	// unset: an unset PREEMPTION_REQUIREMENTS allows prio preemption (subject to

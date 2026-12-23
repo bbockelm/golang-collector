@@ -7,7 +7,6 @@
 ALLOW_PSLOT_PREEMPTION gap preempting several dynamic slots of one p-slot (pslotMultiMatch)
 FORCE_NEGOTIATOR_SLOT_WEIGHT gap SLOT_WEIGHT overrides the slot ad's own SlotWeight
 GROUP_DYNAMIC_MACH_CONSTRAINT gap obsolete name of NEGOTIATOR_SLOT_POOLSIZE_CONSTRAINT
-MATCH_WORKING_CM_SLOTS gap match slots advertised by the central manager's own startd
 NEGOTIATOR_CONSIDER_EARLY_PREEMPTION gap preempt claims still in their startup window
 NEGOTIATOR_CROSS_SLOT_PRIOS gap publish every slot's user priorities into each slot ad
 STARTD_RESOURCE_PREFIX gap slot-name prefix for NEGOTIATOR_CROSS_SLOT_PRIOS

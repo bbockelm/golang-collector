@@ -245,7 +245,9 @@ immediately. Guards: skip if `now - completedLastCycle < NEGOTIATOR_CYCLE_DELAY`
    p-slot as its `Cpus`.
 4. `trimStartdAds` (shutdown-threshold + preemption-logic trims; with
    preemption deferred we trim claimed non-pslot ads, matching
-   `NEGOTIATOR_CONSIDER_PREEMPTION=false` semantics),
+   `NEGOTIATOR_CONSIDER_PREEMPTION=false` semantics; claimed slots with
+   `WantMatching = false`, and claimed p-slots with `WorkingCM` set unless
+   `MATCH_WORKING_CM_SLOTS`, are trimmed in either mode),
    `insertNegotiatorMatchExprs` (`NEGOTIATOR_MATCH_EXPRS`).
 5. **Dispatch**: flat pool (<=1 group) -> floor round (submitters under their
    `Floor`) then main `negotiateWithGroup` over all submitters; HGQ (>1 group)
