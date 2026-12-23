@@ -67,7 +67,7 @@ type Config struct {
 	// UpdateInterval is NEGOTIATOR_UPDATE_INTERVAL (default 300s): how often
 	// the NegotiatorAd is published.
 	UpdateInterval time.Duration
-	// CycleStatsLength is NEGOTIATOR_CYCLE_STATS_LENGTH (default 3, cap 100):
+	// CycleStatsLength is NEGOTIATION_CYCLE_STATS_LENGTH (default 3, cap 100):
 	// how many recent cycles' stats to keep and publish on the NegotiatorAd
 	// (suffixes 0..N-1, 0 = newest). Mirrors the C++ ring
 	// (matchmaker.h MAX_NEGOTIATION_CYCLE_STATS = 100).
@@ -103,7 +103,7 @@ type Negotiator struct {
 }
 
 const (
-	defaultCycleStatsLength = 3   // C++ NEGOTIATOR_CYCLE_STATS_LENGTH default
+	defaultCycleStatsLength = 3   // C++ NEGOTIATION_CYCLE_STATS_LENGTH default
 	maxCycleStatsLength     = 100 // C++ MAX_NEGOTIATION_CYCLE_STATS
 )
 
@@ -114,6 +114,38 @@ func (n *Negotiator) recordCycleLocked(s *CycleStats) {
 	n.cycleRing = append([]*CycleStats{s}, n.cycleRing...)
 	if len(n.cycleRing) > n.cfg.CycleStatsLength {
 		n.cycleRing = n.cycleRing[:n.cfg.CycleStatsLength]
+	}
+}
+
+// ApplyKnobs sets the daemon-level timing and stats fields from HTCondor
+// configuration: NEGOTIATOR_INTERVAL, NEGOTIATOR_CYCLE_DELAY,
+// NEGOTIATOR_MIN_INTERVAL, NEGOTIATOR_UPDATE_INTERVAL (seconds) and
+// NEGOTIATION_CYCLE_STATS_LENGTH. A knob that is unset or not a positive
+// integer leaves its field unchanged, so New applies the default.
+func (c *Config) ApplyKnobs(get func(key string) (string, bool)) {
+	positive := func(key string) (int, bool) {
+		v, ok := get(key)
+		if !ok {
+			return 0, false
+		}
+		n, err := strconv.Atoi(strings.TrimSpace(v))
+		return n, err == nil && n > 0
+	}
+	for _, k := range []struct {
+		key string
+		dst *time.Duration
+	}{
+		{"NEGOTIATOR_INTERVAL", &c.Interval},
+		{"NEGOTIATOR_CYCLE_DELAY", &c.CycleDelay},
+		{"NEGOTIATOR_MIN_INTERVAL", &c.MinInterval},
+		{"NEGOTIATOR_UPDATE_INTERVAL", &c.UpdateInterval},
+	} {
+		if n, ok := positive(k.key); ok {
+			*k.dst = time.Duration(n) * time.Second
+		}
+	}
+	if n, ok := positive("NEGOTIATION_CYCLE_STATS_LENGTH"); ok {
+		c.CycleStatsLength = n
 	}
 }
 

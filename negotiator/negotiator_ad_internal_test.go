@@ -100,3 +100,27 @@ func TestNegotiatorAdCycleStatsRing(t *testing.T) {
 func classadInt(ad interface{ EvaluateAttrInt(string) (int64, bool) }, attr string) (int64, bool) {
 	return ad.EvaluateAttrInt(attr)
 }
+
+// TestApplyKnobs pins the daemon-level knob names to the C++ ones
+// (matchmaker.cpp:715-943): NEGOTIATION_CYCLE_STATS_LENGTH, not NEGOTIATOR_.
+func TestApplyKnobs(t *testing.T) {
+	knobs := map[string]string{
+		"NEGOTIATOR_INTERVAL":            "30",
+		"NEGOTIATOR_CYCLE_DELAY":         " 7 ",
+		"NEGOTIATOR_MIN_INTERVAL":        "bogus",
+		"NEGOTIATOR_UPDATE_INTERVAL":     "-5",
+		"NEGOTIATION_CYCLE_STATS_LENGTH": "12",
+		"NEGOTIATOR_CYCLE_STATS_LENGTH":  "99",
+	}
+	var cfg Config
+	cfg.ApplyKnobs(func(k string) (string, bool) { v, ok := knobs[k]; return v, ok })
+	if cfg.Interval != 30*time.Second || cfg.CycleDelay != 7*time.Second {
+		t.Errorf("Interval/CycleDelay = %v/%v, want 30s/7s", cfg.Interval, cfg.CycleDelay)
+	}
+	if cfg.MinInterval != 0 || cfg.UpdateInterval != 0 {
+		t.Errorf("invalid values must leave the default to New: MinInterval=%v UpdateInterval=%v", cfg.MinInterval, cfg.UpdateInterval)
+	}
+	if cfg.CycleStatsLength != 12 {
+		t.Errorf("CycleStatsLength = %d, want 12 from NEGOTIATION_CYCLE_STATS_LENGTH", cfg.CycleStatsLength)
+	}
+}

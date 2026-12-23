@@ -199,7 +199,7 @@ is unchanged.
 ## 7. Full NegotiatorAd stats + userprio-locate polish  ✅ DONE
 
 Delivered: the NegotiatorAd now carries a **ring of the last N cycles**
-(`NEGOTIATOR_CYCLE_STATS_LENGTH`, default 3, cap 100), newest-first suffix
+(`NEGOTIATION_CYCLE_STATS_LENGTH`, default 3, cap 100), newest-first suffix
 `0..N-1`, with the full C++ attribute set — Period, MatchRate/MatchRateSustained,
 Pies, SlotShareIter, NumSchedulers, ActiveSubmitterCount, ScheddsOutOfTime,
 SubmittersFailed/OutOfTime, and aggregate CpuTime (getrusage). The
@@ -236,8 +236,8 @@ is advertised promptly/queryably so `condor_userprio`'s locate succeeds.
   `TestResList` + `TestGetResListWire`.
 - **Ceiling/floor/priority-factor lease commands (`MANAGE_*`) — DEFERRED.** They
   need new cedar command ints (`MANAGE_CEILING`/`MANAGE_FLOOR`/
-  `MANAGE_PRIORITY_FACTOR`) *and* lease storage on the accountant record; a niche
-  local HTCondor extension. Do the cedar command-int PR first, then the
+  `MANAGE_PRIORITY_FACTOR`) *and* lease storage on the accountant record
+  (HTCondor 25.12+). Do the cedar command-int PR first, then the
   accountant `SetCeilingLease` / expiry.
 - **`PRIORITY_FACTOR_AUTHORIZATION` user-map — DEFERRED (needs infra).** The C++
   path (matchmaker.cpp:1107-1140) maps the authenticated identity through the

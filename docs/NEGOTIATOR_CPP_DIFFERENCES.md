@@ -131,14 +131,14 @@ it behind `AdSource` so both modes get it.
 - **Unimplemented userprio bits.** `GET_RESLIST` (463) is skipped — the command
   int isn't in `cedar/commands` yet. `SET_PRIORITYFACTOR` requires `ADMINISTRATOR`
   (the C++ `PRIORITY_FACTOR_AUTHORIZATION` user-map path is deferred). The
-  ceiling/floor/priority-factor **lease** commands (a local HTCondor extension)
-  are not ported.
+  ceiling/floor/priority-factor **lease** commands (HTCondor 25.12+) are not
+  ported.
 - **ClassAd cycle handling.** A mutually-recursive cross-ad reference in a
   `Requirements`/`Rank` expression yields **ERROR** in the Go classad library vs.
   **UNDEFINED** in C++ (a pre-existing library-wide convention, not introduced by
   the negotiator). Both mean "no match," so matchmaking outcomes agree.
 - **NegotiatorAd cycle stats.** Go now keeps a **ring of the last N cycles**
-  (`NEGOTIATOR_CYCLE_STATS_LENGTH`, default 3, cap 100), published newest-first
+  (`NEGOTIATION_CYCLE_STATS_LENGTH`, default 3, cap 100), published newest-first
   with suffix `0..N-1`, and the full C++ attribute set: Period, MatchRate/
   MatchRateSustained, Pies, SlotShareIter, NumSchedulers, ActiveSubmitterCount,
   ScheddsOutOfTime, SubmittersFailed/OutOfTime. Two deviations remain:
