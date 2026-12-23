@@ -92,6 +92,9 @@ type Config struct {
 	// Authorizer, if set, is installed on the Collector's own command server to
 	// enforce per-command HTCondor ALLOW_/DENY_ authorization. Optional; nil allows
 	// any authenticated peer (the Security authentication policy still applies).
+	// It also decides which peers asking for private attributes (a query ad's
+	// SendPrivateAttributes) get them: those it admits at NEGOTIATOR or
+	// ADMINISTRATOR. With no Authorizer, queries never return private attributes.
 	// When embedding via RegisterOn, set the authorizer on the host server instead.
 	Authorizer func(perm, peerAddr, user string) bool
 
