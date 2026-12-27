@@ -55,8 +55,14 @@ func startCollector(t *testing.T) (*store.Store, string, func()) {
 // startCollectorFwd is startCollector with an optional view-forwarder attached.
 func startCollectorFwd(t *testing.T, fwd *Forwarder) (*store.Store, string, func()) {
 	t.Helper()
+	return startCollectorSec(t, plaintextSec(), fwd)
+}
+
+// startCollectorSec is startCollectorFwd with the server's security policy sec.
+func startCollectorSec(t *testing.T, sec *security.SecurityConfig, fwd *Forwarder) (*store.Store, string, func()) {
+	t.Helper()
 	st := store.New()
-	srv := New(st, plaintextSec(), fwd)
+	srv := New(st, sec, fwd)
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)

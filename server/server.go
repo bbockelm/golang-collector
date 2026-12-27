@@ -93,6 +93,7 @@ func updateHandler(st store.Backend, t store.AdType, cmd int, fwd *Forwarder) ce
 		if err != nil {
 			return err
 		}
+		text = stampIdentity(text, c.Negotiation)
 		// The startd's public and private ads arrive in the SAME message
 		// (finishUpdate puts both under one end_of_message). Read the optional
 		// private ad now -- before storing the public one -- so the stream stays
@@ -170,6 +171,65 @@ func updateHandler(st store.Backend, t store.AdType, cmd int, fwd *Forwarder) ce
 	}
 }
 
+// stampIdentity makes an ad's AuthenticatedIdentity and AuthenticationMethod those of
+// the session it came on, as HTCondor's collector does: a sender cannot set them, and
+// an ad from a session that did not authenticate has neither.
+func stampIdentity(text string, n *security.SecurityNegotiation) string {
+	user, method := "", ""
+	if n != nil && n.Authentication && n.User != "" {
+		user, method = n.User, string(n.NegotiatedAuth)
+	}
+	if user == "" && !hasIdentityLine(text) {
+		return text
+	}
+	var b strings.Builder
+	b.Grow(len(text) + len(user) + len(method) + 64)
+	if user != "" {
+		b.WriteString("AuthenticatedIdentity = ")
+		b.WriteString(quoteClassAdString(user))
+		b.WriteByte('\n')
+		if method != "" {
+			b.WriteString("AuthenticationMethod = ")
+			b.WriteString(quoteClassAdString(method))
+			b.WriteByte('\n')
+		}
+	}
+	for line := range strings.SplitSeq(text, "\n") {
+		if line == "" || isIdentityLine(line) {
+			continue
+		}
+		b.WriteString(line)
+		b.WriteByte('\n')
+	}
+	return b.String()
+}
+
+// hasIdentityLine reports whether text has an AuthenticatedIdentity or
+// AuthenticationMethod line.
+func hasIdentityLine(text string) bool {
+	for line := range strings.SplitSeq(text, "\n") {
+		if isIdentityLine(line) {
+			return true
+		}
+	}
+	return false
+}
+
+func isIdentityLine(line string) bool {
+	name := strings.TrimLeft(line, " \t")
+	if i := strings.IndexAny(name, "= \t"); i >= 0 {
+		name = name[:i]
+	}
+	return strings.EqualFold(name, "AuthenticatedIdentity") || strings.EqualFold(name, "AuthenticationMethod")
+}
+
+// quoteClassAdString renders s as a ClassAd string literal.
+func quoteClassAdString(s string) string {
+	return `"` + classAdStringEscaper.Replace(s) + `"`
+}
+
+var classAdStringEscaper = strings.NewReplacer(`\`, `\\`, `"`, `\"`)
+
 // isCanceled reports whether err is a context cancellation or deadline -- i.e. the
 // operation was aborted (collector shutdown, or the peer went away), not rejected.
 // Such an error is not a bad ad and must not be logged as one.
@@ -206,6 +266,7 @@ func ackUpdateHandler(st store.Backend, t store.AdType, fwd *Forwarder) cedarser
 		if err != nil {
 			return err
 		}
+		text = stampIdentity(text, c.Negotiation)
 		// A startd sends its private ad after the public one, in the same
 		// message (Resource::update_with_ack). The C++ collector does not store
 		// it on this command -- receive_update_expect_ack calls collect()
