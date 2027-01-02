@@ -3,13 +3,13 @@ module github.com/bbockelm/golang-collector
 go 1.26.3
 
 require (
-	github.com/PelicanPlatform/classad v0.57.1
-	github.com/PelicanPlatform/classad/collections v0.57.1
-	github.com/PelicanPlatform/classad/db v0.57.1
-	github.com/PelicanPlatform/classad/dbrpc v0.57.1
-	github.com/bbockelm/golang-ccb v0.9.1
+	github.com/PelicanPlatform/classad v0.58.1
+	github.com/PelicanPlatform/classad/collections v0.58.1
+	github.com/PelicanPlatform/classad/db v0.58.1
+	github.com/PelicanPlatform/classad/dbrpc v0.58.1
+	github.com/bbockelm/golang-ccb v0.9.2
 	github.com/htcondor/cedar v0.7.31
-	github.com/htcondor/golang-htcondor v0.41.0
+	github.com/htcondor/golang-htcondor v0.42.0
 	github.com/prometheus/client_golang v1.25.0
 	go.opentelemetry.io/otel v1.48.0
 	go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp v1.48.0
@@ -19,13 +19,13 @@ require (
 
 require (
 	github.com/RoaringBitmap/roaring/v2 v2.29.0 // indirect
-	github.com/bbockelm/golang-ccb/asn v0.8.2 // indirect
+	github.com/bbockelm/golang-ccb/asn v0.9.1 // indirect
 	github.com/bbockelm/gosssd v0.0.4 // indirect
 	github.com/beorn7/perks v1.0.1 // indirect
 	github.com/bits-and-blooms/bitset v1.25.0 // indirect
 	github.com/cenkalti/backoff/v7 v7.0.3 // indirect
 	github.com/cespare/xxhash/v2 v2.3.0 // indirect
-	github.com/coder/websocket v1.8.16 // indirect
+	github.com/coder/websocket v1.8.17 // indirect
 	github.com/dgraph-io/ristretto/v2 v2.4.2 // indirect
 	github.com/dunglas/httpsfv v1.1.1 // indirect
 	github.com/dustin/go-humanize v1.0.1 // indirect
@@ -56,7 +56,7 @@ require (
 	github.com/prometheus/common v0.72.0 // indirect
 	github.com/prometheus/procfs v0.22.0 // indirect
 	github.com/quic-go/qpack v0.6.0 // indirect
-	github.com/quic-go/quic-go v0.66.0 // indirect
+	github.com/quic-go/quic-go v0.67.0 // indirect
 	github.com/quic-go/webtransport-go v0.14.0 // indirect
 	github.com/remyoudompheng/bigfft v0.0.0-20230129092748-24d4a6f8daec // indirect
 	github.com/sethvargo/go-retry v0.4.0 // indirect
